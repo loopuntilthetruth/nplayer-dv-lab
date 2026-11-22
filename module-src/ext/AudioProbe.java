@@ -40,7 +40,7 @@ public final class AudioProbe {
     /** smali 注入点（PlayerServiceV2.l0）。参数是 nPlayer 的 MediaPlayer。 */
     public static void onAudio(Object mp) {
         try {
-            StringBuilder sb = new StringBuilder(512);
+            StringBuilder sb = new StringBuilder(2048);
             sb.append("\n===== audio probe =====");
 
             if (mp == null) {
@@ -79,7 +79,45 @@ public final class AudioProbe {
                 sb.append("\n  isSPDIFOutput: ").append(t);
             }
 
-            // 所有音轨：名字 + enabled
+            // ★ 1.207：直接打印 native 给的原始 JSON（getTrackNative）。
+            //   TrackInfo.init() 是从这段 JSON 里读 "enabled"，所以这里能看到
+            //   native 到底报了什么，而不是经过 TrackInfo 包装后的结果。
+            sb.append("\n  --- getTrackNative 原始 JSON ---");
+            try {
+                Method cntM = null;
+                Class<?> k = c;
+                while (k != null && cntM == null) {
+                    try { cntM = k.getDeclaredMethod("getTrackCountNative"); }
+                    catch (NoSuchMethodException e) { k = k.getSuperclass(); }
+                }
+                if (cntM != null) {
+                    cntM.setAccessible(true);
+                    int n = (Integer) cntM.invoke(mp);
+                    sb.append("\n  trackCountNative=").append(n);
+                    Method gtM = null;
+                    k = c;
+                    while (k != null && gtM == null) {
+                        try { gtM = k.getDeclaredMethod("getTrackNative", int.class); }
+                        catch (NoSuchMethodException e) { k = k.getSuperclass(); }
+                    }
+                    if (gtM != null) {
+                        gtM.setAccessible(true);
+                        for (int i = 0; i < n; i++) {
+                            try {
+                                String js = (String) gtM.invoke(mp, i);
+                                sb.append("\n  [").append(i).append("] ").append(js);
+                            } catch (Throwable t) {
+                                sb.append("\n  [").append(i).append("] ERR ").append(t);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                sb.append("\n  raw JSON 获取失败: ").append(t);
+            }
+
+            // 通过 TrackInfo 组装后的视图（对照用）
+            sb.append("\n  --- getTrackInfo() 组装后 ---");
             try {
                 Object list = call(c, mp, "getTrackInfo");
                 if (list instanceof ArrayList) {
@@ -88,37 +126,27 @@ public final class AudioProbe {
                     int n = 0;
                     for (Object ti : arr) {
                         if (ti == null) continue;
+                        Class<?> tc = ti.getClass();
+                        // 只关心 视频/音频 两类，字幕太多不刷
+                        Object tt = null;
+                        try { tt = call(tc, ti, "getTrackType"); } catch (Throwable ignored) { }
+                        int ttI = (tt instanceof Integer) ? (Integer) tt : -1;
+                        if (ttI == 0 && n > 4) { n++; continue; }
                         StringBuilder one = new StringBuilder();
                         one.append("\n    [").append(n).append("] ");
-                        Class<?> tc = ti.getClass();
-                        try {
-                            Object nm = call(tc, ti, "getName");
-                            one.append("name=").append(nm);
-                        } catch (Throwable ignored) { }
-                        try {
-                            Object en = call(tc, ti, "isEnabled");
-                            one.append(" enabled=").append(en);
-                        } catch (Throwable ignored) { }
-                        try {
-                            Object tt = call(tc, ti, "getTrackType");
-                            one.append(" trackType=").append(tt);
-                        } catch (Throwable ignored) { }
+                        try { one.append("name=").append(call(tc, ti, "getName")); }
+                        catch (Throwable ignored) { }
+                        try { one.append(" enabled=").append(call(tc, ti, "isEnabled")); }
+                        catch (Throwable ignored) { }
+                        one.append(" trackType=").append(ttI);
                         try {
                             Object mf = call(tc, ti, "getMediaFormat");
-                            if (mf != null) {
-                                // MediaFormat.toString() 会带 mime / sample-rate / channel-count
-                                one.append("\n         fmt=").append(mf);
-                            }
+                            if (mf != null) one.append("\n         fmt=").append(mf);
                         } catch (Throwable ignored) { }
-                        // 标出选中的那条
-                        if (sel != null && ((Integer) sel) == n) {
-                            one.append("   <== SELECTED");
-                        }
+                        if (sel != null && ((Integer) sel) == n) one.append("   <== SELECTED");
                         sb.append(one);
                         n++;
                     }
-                } else {
-                    sb.append("\n  getTrackInfo -> ").append(list);
                 }
             } catch (Throwable t) {
                 sb.append("\n  getTrackInfo: ").append(t);
@@ -127,6 +155,44 @@ public final class AudioProbe {
             emit(sb);
         } catch (Throwable t) {
             Log.e(TAG, "onAudio 失败", t);
+        }
+    }
+
+    /**
+     * 1.207：MediaPlayer.selectTrack(int) 插桩。
+     *
+     * 想确认：自动选轨/手动切轨时 selectTrack 发出没有，选完 enabled 有没有变。
+     * 只读不拦截。
+     */
+    public static void onSelectTrack(Object mp, int idx) {
+        try {
+            StringBuilder sb = new StringBuilder(256);
+            sb.append("\n[selectTrack] idx=").append(idx);
+            if (mp == null) {
+                sb.append(" mp=null");
+                emit(sb);
+                return;
+            }
+            try {
+                Object sel = call(mp.getClass(), mp, "getSelectedAudioStreamIndex");
+                sb.append(" -> selectedAudioStreamIndex=").append(sel);
+            } catch (Throwable ignored) { }
+            try {
+                Object list = call(mp.getClass(), mp, "getTrackInfo");
+                if (list instanceof ArrayList) {
+                    ArrayList<?> arr = (ArrayList<?>) list;
+                    if (idx >= 0 && idx < arr.size() && arr.get(idx) != null) {
+                        Object ti = arr.get(idx);
+                        Class<?> tc = ti.getClass();
+                        try { sb.append(" name=").append(call(tc, ti, "getName")); }
+                        catch (Throwable ignored) { }
+                        try { sb.append(" enabled=").append(call(tc, ti, "isEnabled")); }
+                        catch (Throwable ignored) { }
+                    }
+                }
+            } catch (Throwable ignored) { }
+            emit(sb);
+        } catch (Throwable ignored) {
         }
     }
 

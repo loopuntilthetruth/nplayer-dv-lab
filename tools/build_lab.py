@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.206.apk"
-MOD_VER = "1.206-lab"
+OUT_NAME = "nplayer-lab-1.207.apk"
+MOD_VER = "1.207-lab"
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -249,6 +249,39 @@ def strip_and_rebuild_dex(inner_bytes, dex_name, drop_prefixes):
     return nd
 
 
+def patch_select_track(smali_dir):
+    """MediaPlayer.selectTrack(int) 入口记录调用（1.207）。
+
+    MediaPlayer.selectTrack 只是转发 iMediaPlayer.selectTrack(i)，实现在 native。
+    这里记录：谁调了、调的哪条、当时那条音轨 enabled 是什么。
+    纯观察，不改变任何行为。
+    """
+    target = 'com/newin/nplayer/media/MediaPlayer.smali'
+    p = os.path.join(smali_dir, target)
+    if not os.path.exists(p):
+        print('  [track] %s 不在，跳过' % target)
+        return False
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-SELECTTRACK' in src:
+        print('  [track] 已是补丁态，跳过')
+        return True
+    sig = '.method public selectTrack(I)V'
+    i = src.find(sig)
+    if i < 0:
+        print('  [track] 未找到 %s，跳过' % sig)
+        return False
+    reg = src.find('.registers', i)
+    j = src.find('\n', reg)
+    inject = (
+        '\n    # [PATCH-SELECTTRACK] 记录选轨调用（1.207，只读）\n'
+        '    invoke-static {p0, p1}, Lext/AudioProbe;->onSelectTrack(Ljava/lang/Object;I)V\n'
+    )
+    new = src[:j + 1] + inject + src[j + 1:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new)
+    print('  [track] 已注入 selectTrack 观察点')
+    return True
+
+
 def patch_g0_force(smali_dir):
     """VideoViewV2.g0(IIZ)V 入口：记录原始 z，并把 z 强制改成 false。
 
@@ -377,6 +410,7 @@ def cmd_build():
         open(vtmp, 'wb').write(vv2_raw)
         sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', vtmp, '-o', vdir])
         if patch_g0_force(vdir):
+            patch_select_track(vdir)
             vout = os.path.join(WORK, 'vv2-patched.dex')
             if os.path.exists(vout):
                 os.remove(vout)
