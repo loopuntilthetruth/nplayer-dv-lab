@@ -1,266 +1,152 @@
 # nplayer-lab
 
-nPlayer 1.8.0.7 的**实验性改装项目**。只做两件稳定版没做成的事：
+nPlayer 1.8.0.7 的改装项目。目标两件事：
 
-1. **EAC3 / TrueHD / MLP 软解** —— 让杜比系音频能出声
-2. **Dolby Vision** —— 让 DV 片源走对解码器
+1. **EAC3 / TrueHD / MLP 软解** —— ✅ **已完成**（1.213）
+2. **Dolby Vision** —— 待办
 
 稳定版在 `D:\Documents\vibe_coding\nplayer`（1.117），**不动它**。
 
 ---
 
-## 为什么另起一个项目
+## 结论先行：EAC3 已修好
 
-这两条改动都动 native（解码器选择路径），不是改个清单或注个 smali 就能完事。
-稳定版已经打了 Release，不适合拿来当试验田——炸了要回滚一整套。
+真机实测（RMX3800 / realme GT7 Pro，root）播 Insidious 2026
+`3840x1604 / EAC3 6ch 48kHz / DV HDR HEVC`：**有声音**，
+探针 `[1] name=eac3 enabled=true`（修复前是 `false`）。
+
+### 根因（一句话）
+
+`dist/nplayer-1.117.apk` 里的 `libffmpeg.so`，编译时带了
+
+```
+--disable-decoder=eac3 --disable-decoder=truehd --disable-decoder=mlp
+```
+
+**库里根本不存在这三个解码器。** `avcodec_find_decoder(0x15028)` 返回 NULL
+→ 音轨无法启用 → `enabled=false` → `K0()` 判定不支持 → 弹窗 + 静音。
+
+稳定版文档的结论是对的。lab 早期两份笔记推翻了它，那是**分析错库**导致的误判。
+
+### 修法
+
+重编 `libffmpeg.so`（去掉那三个 disable），替换内外层。
+见 `tools/rebuild_ffmpeg.py`。
+
+---
+
+## 曾经踩的坑（省得下次再踩）
+
+### 坑 1：分析错了库，结论全错
+
+| 库 | 大小 | eac3 | `--disable-decoder` |
+|---|---|---|---|
+| `nplayer/apk/inner/lib/libffmpeg.so` | 13,441,504 | **有** | 0 个 |
+| `nplayer/dist/nplayer-1.117.apk` 内 | 13,927,200 | **无** | **3 个** |
+
+前者只是参考样本，后者才是打进 APK 的。早期结论全部来自前者，与实际无关。
+
+### 坑 2：LSPatch 外层 so 才是实际加载的
+
+外层 APK 的 `lib/arm64-v8a/` 也有一整套 so，**系统加载外层**；
+内层 `assets/lspatch/origin.apk` 里的只是备份。改内层 = 白改。
+
+### 坑 3：1.118 换库失败的真正原因（不是 BZip2）
+
+两个编译错误：
+
+1. **`B0` 宏污染**：`faandct.c` / `faanidct.c` 各自 `#define B0 1.0...` 没 `#undef`，
+   4.3 的 unity build 把多个 .c 拼一起编时宏泄漏，污染 `hevc_mvs.c` 的
+   `TAB_MVF_PU(B0)` → `y ## B0` 展开成 `y0x00000000`，编译直接失败。
+   → 在这两文件**末尾**补 `#undef B0`（末尾才有效）。
+2. **`faanidct.c` 缺 `emms_c`**：单独编译时没包含 `libavutil/internal.h`。
+
+后果：`hevc_mvs.o` / `opus_pvq.o` 编不出来 → so 里 5 个符号是 UND →
+`dlopen` 报 `cannot locate symbol "ff_hevc_luma_mv_merge_mode"`。
+
+### 坑 4：链接必须 `-Wl,-Bsymbolic`
+
+否则汇编目标文件（`aarch64/fft_neon.o`）对 `ff_cos_32` 等的绝对重定位报
+`R_AARCH64_ADR_PREL_PG_HI21 cannot be used against symbol ... recompile with -fPIC`。
+
+### 坑 5：nPlayer 不走 Android MediaCodec
+
+用的是自带 FFmpeg 软解。所以 logcat 里**永远不会有音频的
+`CCodec: Created component`**。把「没有这项日志」当成「没有解码」是错的。
+
+### 坑 6：原厂 FFmpeg 的 codec_id 枚举被改过
+
+- `truehd` = **0x1502c**（标准 0x1502f）
+- `mlp` = **0x1501d**（标准 0x15006）
+
+按标准枚举推算会全错。
+
+### 一个走错方向但结论仍成立的枝节
+
+`StreamInfo+0x50` 确实是 `enabled` 的读取来源（反汇编 `get_track` 没错），
+但那只是**上报**状态，不是拦截原因。
+往那里塞 `mov w8,#1`（1.210/1.211）只会让弹窗消失，不会让解码器出现。
+`tools/patch_so_eac3.py` 留作反面教材。
+
+---
+
+## 构建
+
+```bash
+# 正式版（无任何诊断代码）
+python tools/build_lab.py build --release
+# -> out/nplayer-lab-1.213-release.apk
+
+# 诊断版（注入 AudioProbe，播放时写 Download/nplab-eac3.txt）
+python tools/build_lab.py build
+# -> out/nplayer-lab-1.213.apk
+
+# 用原厂 ffmpeg（回退）
+python tools/build_lab.py build --release --orig-ffmpeg
+
+# 校验
+python tools/build_lab.py verify
+```
+
+release 版的特征（verify 会检查）：
+
+- `classes.dex` / `classes2.dex` **与原版字节一致**（完全没动）
+- `classes3.dex` 只删了旧 `RotExt`（必要）
+- `classes4.dex` 只有 7 个 `RotExt` 类，**无 AudioProbe**
+- 内外层 `libffmpeg.so` 都含 `ff_eac3_decoder`
+
+## 重编 FFmpeg
+
+```bash
+python tools/rebuild_ffmpeg.py build   # 修宏 + 编缺失 .o + 重链接
+python tools/rebuild_ffmpeg.py check   # 确认 eac3/truehd/mlp 符号
+```
+
+产物 `nplayer/ffmpeg-build/rebuild/libffmpeg.so`，build_lab 会自动用它。
+
+## 设备上验证解码器（需 root）
+
+```bash
+adb push build/codec_check /data/local/tmp/
+LIB=$(adb shell su -c 'ls -d /data/app/*/com.newin.nplayer.pro*/lib/arm64' | tr -d '\r')
+adb shell su -c "LD_LIBRARY_PATH=$LIB /data/local/tmp/codec_check $LIB/libffmpeg.so"
+```
+
+⚠ Git Bash 必须先 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'`，
+否则 `adb push` 的 `/data/local/tmp/...` 会被当成 Windows 路径。
 
 ## 目录
 
 ```
-diag/      诊断 APK 源码（先取证，别瞎改）
-  java/com/nplayerlab/diag/DiagActivity.java
-  AndroidManifest.xml
-tools/     构建脚本
-  build_diag.py     构建诊断 APK（aapt2 -> javac -> d8 -> sign，十几秒）
-notes/     结论与证据
-  eac3-dv-recheck-2026-11-22.md    ★ 推翻旧结论的复核报告，先看这个
-out/       产物（gitignore）
+module-src/ext/     RotExt.java（旋转/比例） AudioProbe.java（诊断，仅诊断版）
+tools/              build_lab.py 主构建 / rebuild_ffmpeg.py 重编 ffmpeg
+                    codec_check.c symcheck.c 设备端解码器自检
+notes/              排查过程与证据
+out/                产物（gitignore）
 ```
 
-## 操作步骤（按顺序走）
-
-### 第 1 步：装诊断 APK，看系统底子
-
-```bash
-python tools/build_diag.py
-adb install -r out/nplayer-lab-diag.apk
-adb shell am start -n com.nplayerlab.diag/.DiagActivity
-```
-
-屏幕上看结果，同时写进 `Download/nplayer-lab-diag.txt`。
-
-它回答三个问题：
-- 系统到底有没有 `audio/eac3` 解码器？（声明 / findDecoderForFormat / 真 create 三重验证）
-- 有没有 `video/dolby-vision`？支持哪些 profile？
-- 设备声明的 HDR 类型里有没有 DOLBY_VISION？
-
-### 第 2 步：播 EAC3 片源，抓 nPlayer 的实际解码路径
-
-```bash
-# 先在 nPlayer 里打开一个 EAC3 片源，播 10 秒以上
-python tools/capture_eac3.py
-```
-
-或者让它清日志并倒计时，你在这段时间去播：
-
-```bash
-python tools/capture_eac3.py --watch --wait 25
-```
-
-产出 `out/eac3-capture-<时间>.txt`，末尾自带判读摘要。
-
-**为什么要第 2 步**：诊断 APK 只能证明「系统有没有解码器」。
-真正要证的是「nPlayer 在解码器创建失败后有没有回退到 FFmpegAudioDecoder」——
-这只有播的时候抓 logcat 才能看到。
-
-### 判读方式
-
-| 诊断 APK 说 | 抓包说 | 结论 |
-|---|---|---|
-| 无 eac3 | 无 FFmpegAudioDecoder | 确认根因：硬解失败无回退 → 做 native 强制软解 |
-| 无 eac3 | 有 FFmpegAudioDecoder | 软解调了但有问题 → 查 open 参数/采样格式/声道 |
-| 有 eac3 | — | 问题不在解码器 → 查直通开关、渲染器、音轨选择 |
-
-## 当前判断（2026-11-22）
-
-### ★ 1.117 本来就该有 EAC3 能力（推翻了稳定版结论）
-
-稳定版记录说 nPlayer 的 FFmpeg 显式 `--disable-decoder=eac3/truehd/mlp`。
-**这条是错的。** 从官方 `libffmpeg.so` 里提出真实 configure 串，一个 `--disable-decoder` 都没有：
-
-```
---disable-shared --disable-debug --disable-programs --disable-doc
---enable-network --disable-encoders --enable-encoder=aac --enable-encoder=mjpeg
---disable-muxers --enable-muxer=mp4 --enable-muxer=mpegts --enable-muxer=spdif
---enable-bsfs --disable-devices --disable-filters
---enable-zlib --enable-bzlib --enable-openssl --enable-libdav1d
-```
-
-而且 eac3 解码器**已注册进 codec_list**（`.data.rel.ro` 里 446 个连续槽位，间距全 8 字节），
-codec_id = 0x15028 与 FFmpeg 枚举一致。软解类 `FFmpegAudioDecoder` 完整存在。
-
-### ★ 1.118 换库失败的真正原因（不是「路径更深」）
-
-对比原厂库与 1.118 重编库的**导出符号**：
-
-| | 原厂 | 1.118 重编 |
-|---|---|---|
-| 导出符号 | 5,611 | 5,422 |
-| 丢失 | — | **319 个** |
-| 其中 BZip2 | 有 | **全丢（35 个）** |
-
-原厂把 BZip2 静态链进去并对外导出（`BZ2_bzDecompress` 等），
-重编的 configure 写的是 `--disable-bzlib`。换库后这些符号消失，
-**实验环境本身就是坏的**，所以「换库仍无声」不能证明「软解路径不通」。
-
-另外：**nPlayer native 层不写 logcat**（`__android_log_print` 出现 0 次），
-所以当时「无解码活动日志」这个观察**本身无效** —— 它压根不产生日志。
-
-### 已排除的假设
-
-| 假设 | 结果 |
-|---|---|
-| FFmpeg 缺 eac3 | ✗ 完整存在 |
-| eac3 未注册 | ✗ 在 codec_list 里 |
-| codec_id 不对 | ✗ 0x15028 正确 |
-| 硬解失败无回退 | ✗ `AndroidMediaPlayer::new_audio_decoder` 先走软解链，成功就直接返回 |
-| 硬解器抢占 | ✗ 软解有结果就不到 MediaCodec |
-
-## 操作步骤
-
-### 第 1 步：装 lab 包，播 EAC3 + 竖屏视频，抓两份日志
-
-```bash
-python tools/build_lab.py build      # 2 分钟左右（要反汇编两个 dex）
-python tools/build_lab.py verify
-adb install -r out/nplayer-lab-1.204.apk
-```
-
-装好后**做两件事**：
-
-1. 播一个 EAC3 片源 10 秒（验证音频）
-2. 从 NAS/SMB 打开那个会拉伸的竖屏视频（验证画面比例）
-
-然后取两份日志：
-
-```bash
-adb shell cat /sdcard/Download/nplab-eac3.txt    # 音频探针
-adb shell cat /sdcard/Download/nplab-smb.txt     # SMB 旋转解析全链路
-```
-
-或直接 `adb logcat -s nplab:V RotExt:V`。
-
-### 1.204 相对 1.203 修了什么（收尾）
-
-1.203 让画面正常了，但有两个副作用：
-
-1. **`fixAspect` 日志刷屏**：`g0` 每帧调用，`fixAspect` 每帧命中，
-   1 秒打出 80+ 行，把 logcat 环形缓冲冲掉，诊断反而失效。
-   → 加 `lastFixSig` 去重，只在参数变化时打一次。
-2. **`logRect` 每帧做反射**：`getMethod("getScalingMode")` 原本在去重**之前**，
-   等于每帧一次反射查找；而且签名里含 `view.getWidth/Height`，
-   布局过程中这两个值每帧在变 → 去重完全失效。
-   → 签名改成只看 `w x h @ rot`，且反射挪到去重之后。
-
-画面表现应与 1.203 完全一致，只是日志干净了、少了每帧反射开销。
-
-### 1.202 相对 1.201 修了什么
-
-**画面拉伸**：定位到 `RotExt.readRotationFromContainer` 的两个问题。
-
-```java
-// 旧：总超时 8 秒，SMB 上拉 16MB moov 根本不够
-private static final long READ_TIMEOUT_MS = 8000;
-
-// readAt 里：只要拿到部分数据就算成功
-failed = total == 0;   // ← 拉一半也返回，得到截断的 moov
-```
-
-截断的 moov 解析不出 tkhd 矩阵 → `rot=0` → 不做宽高对调 → 竖屏拉伸。
-
-改成**空闲超时**（连续 5 秒无新数据才判失败，总上限 30 秒），
-并且在 `readAt` / `readRotationFromContainer` 的每个失败点都记 `scanLog`，
-最终落盘到 `nplab-smb.txt`，能直接看出卡在第几跳、moov 是否完整。
-
-**同时修掉一个会白干整个构建的坑**：RotExt 旧版定义在 `classes3.dex`，
-新版编进 `classes4.dex`。同名类共存时 ART 取先出现的 → classes3 在 classes4 之前，
-**旧版会赢，所有改动失效**。构建脚本现在会先把 classes3 里的
-`ext/RotExt*` 全部删掉再打包（7 个 smali：RotExt + 5 个内部类 + State）。
-
-判断 dex 归属必须按**类定义**看（解析 `class_defs`），
-不能搜字节串——`classes2.dex` 里只是 `invoke-static Lext/RotExt;` 的**引用**，
-按引用找会删错文件、删不到东西然后白跑一轮。
-
-### 判读表 — EAC3
-
-| 探针看到 | 含义 | 下一步 |
-|---|---|---|
-| 音轨 mime = `audio/eac3`，enabled=false | Demuxer 认得，但解码器没接管 | 查软解为何没成功 |
-| 音轨 mime 是别的（如 `audio/ac3`） | Demuxer 认错了 | 补 codec 映射 |
-| 有音轨但 `name` 为空/null | Demuxer 完全没识别 | 查 demuxer |
-| enabled=true 但没声音 | 解码成功，问题在渲染/输出 | 查 AudioTrack / 声道映射 |
-
-### 判读表 — 画面比例（看 `nplab-smb.txt`）
-
-| 看到 | 含义 |
-|---|---|
-| `最终 rot=90/180/270` 但画面还是拉伸 | 解析对了，问题在布局（对调没生效） |
-| `最终 rot=0` + `moov 不完整` | 超时导致 moov 截断 → 1.202 已放宽，若仍出现说明要更大 |
-| `最终 rot=0` + `hop0 head短/空` | URLConnection 根本读不到数据（SMB 连接问题） |
-| `最终 rot=0` + `未见 moov` | 盒子链扫了 32 跳没找到 moov（文件结构特殊） |
-| `moov解析 rot=0` | 找到 moov 但 tkhd 里矩阵是单位阵（文件本身没旋转标记） |
-
-### 第 2 步（可选）：对比实验
-
-用手机自带的播放器播同一个 EAC3 文件。如果自带播放器也没声音，
-说明问题在系统层（无解码器且无软解），nPlayer 能修；如果自带播放器有声音，
-说明系统层有别的解码途径，可以从那边反推。
-
-## 施工纪律
-
-- 底座是 `nplayer/dist/nplayer-1.117.apk`（已打 Release 的稳定版），**只加探针，不改别的**。
-- 改动在**内层** `assets/lspatch/origin.apk` 的 classes.dex，外层 dex 不能动。
-- 新增的类放 `classes4.dex`（原版只有 classes~classes3，无冲突）。
-- **不做换库**。原厂库已经够了，先查清「为什么没用上」。
-
-### Dolby Vision（详见文末，EAC3 完成后再做）
-
-OPPO PKJ110 有独立 DV 解码器（P5+P8 都支持），值得做。
-realme RMX3800 没有，做不了。
-
-## 硬约束
-
-1. 底座是 `nplayer/dist/nplayer-1.117.apk`。**不改 native so**，先让探针说话。
-2. 构建链沿用 1.117：JingMatrix LSPatch v1.2 + Java 21 + 16KB ELF 对齐。
-3. **工具链目录绝不入 git**（1.118 把 NDK 提交进历史，push 被 GitHub 拒的事故）。
-4. 别在 native 上做没验证过的补丁。
-
----
-
-## ⏸ Dolby Vision（EAC3 完成后再做）
-
-### OPPO PKJ110（SM8750 / Android 17）—— 能做
-
-诊断结果：
-
-```
-HDR types : DOLBY_VISION HDR10 HLG HDR10+
-DV 解码器 : c2.qti.dv.decoder            profiles: [0x20, 0x100]
-DV 解码器 : c2.qti.dv.decoder.secure     profiles: [0x20, 0x100]
-video/dolby-vision 声明=true 可创建=true
-```
-
-`0x20` = `DolbyVisionProfileDvheStn` = **Profile 5**
-`0x100` = `DolbyVisionProfileDvheSt` = **Profile 8**
-
-这台机器有独立的 DV 解码器，P5 和 P8 硬件都支持。
-而 nPlayer 的 MIME 表里没有 `video/dolby-vision`（`dolby-vision`/`dvhe`/`dvh1` 串一次都没有），
-所以 DV 片源被当普通 HEVC 喂进去 → P5 色彩错。
-
-**改造路径**：让 nPlayer 对 DV 片源申请 `video/dolby-vision`。
-- 识别 DV：解 `avcC`/`hvcC` 旁边的 `dvcC`/`dvvC` box，或读 DOVI configuration record
-- 换 MIME：native 层 `AMediaCodec_createDecoderByType` 处改写，
-  或在 `CodecInfo` 构造阶段把 mime 定成 DV
-
-### realme RMX3800（SM8650 / Android 16）—— 做不了
-
-```
-HDR types : HDR10 HLG HDR10+
-video/dolby-vision 声明=false
-全部含 dolby/dv 关键字的解码器：（无）
-```
-
-**注意诊断器的一个误报**：这台机器 `createDecoderByType("video/dolby-vision")`
-返回了 `c2.qti.hevc.decoder`（成功），但那是 `createDecoderByType` 的兜底行为落到了
-默认 HEVC 解码器，**不代表支持 DV** —— HDR 列表里没有 DOLBY_VISION，
-`dumpsys media.codec` 里也没有任何 dv 解码器。这台机器 P5 无解，P8 只能退回 HDR10 基础层。
+## 待办
+
+- **Dolby Vision**：未开始。注意本片是 `DV HDR H.265`，设备声明
+  `hdrTypes` 里有 `DOLBY_VISION`，但 nPlayer 走软解，需单独查。
+- 旧笔记里「推翻稳定版结论」的部分已被本轮真机实证推翻，**以本 README 为准**。

@@ -67,11 +67,14 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.213.apk"
+OUT_NAME = "nplayer-lab-1.213.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
 MOD_VER = "1.213-lab"
 
 # 要打的 so（内外层路径相同）
 SO_TARGET = 'lib/arm64-v8a/libffmpeg.so'
+
+# release 模式：不注入任何诊断（AudioProbe / onG0 / selectTrack 观察点）
+RELEASE = '--release' in sys.argv
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -143,6 +146,9 @@ def build_ext_dex():
         if f.endswith('.class'):
             os.remove(os.path.join(cls, 'ext', f))
     srcs = [os.path.join(EXT_SRC, f) for f in ('AudioProbe.java', 'RotExt.java')]
+    if RELEASE:
+        # release 不编 AudioProbe（诊断类），只留 RotExt
+        srcs = [os.path.join(EXT_SRC, 'RotExt.java')]
     sh([os.path.join(JAVA_HOME, 'bin', 'javac.exe'), '-encoding', 'UTF-8',
         '-source', '8', '-target', '8', '-bootclasspath', ANDROID_JAR,
         '-d', cls] + srcs)
@@ -360,7 +366,6 @@ def patch_probe(smali_dir):
 def cmd_build():
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(DIST, exist_ok=True)
-
     if not os.path.exists(BASE_APK):
         raise SystemExit('底座不存在: %s\n先确认 nplayer/dist/nplayer-1.117.apk 在' % BASE_APK)
 
@@ -375,26 +380,33 @@ def cmd_build():
     with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
         dex = z.read(dex_name)
 
-    print('[3/7] 反汇编')
-    smali_dir = os.path.join(WORK, 'smali')
-    import shutil
-    if os.path.isdir(smali_dir):
-        shutil.rmtree(smali_dir, ignore_errors=True)
-    os.makedirs(smali_dir, exist_ok=True)
-    tmpdex = os.path.join(WORK, 'tmp.dex')
-    open(tmpdex, 'wb').write(dex)
-    sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
+    # release 模式不注入 AudioProbe，所以没必要反汇编/重打 classes.dex：
+    # baksmali/smali 往返虽然语义等价，但会改动字节（字符串池顺序、指令编码），
+    # release 应保持原样。
+    if RELEASE:
+        print('[3/7] release 模式：不做 baksmali/smali 往返，classes.dex 原样保留')
+        new_dex = dex
+    else:
+        print('[3/7] 反汇编')
+        smali_dir = os.path.join(WORK, 'smali')
 
-    print('[4/7] 注入 AudioProbe')
-    patch_probe(smali_dir)
+        if os.path.isdir(smali_dir):
+            shutil.rmtree(smali_dir, ignore_errors=True)
+        os.makedirs(smali_dir, exist_ok=True)
+        tmpdex = os.path.join(WORK, 'tmp.dex')
+        open(tmpdex, 'wb').write(dex)
+        sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
 
-    print('[5/7] 重打 dex + 编译 ext dex')
-    outdex = os.path.join(WORK, 'patched.dex')
-    if os.path.exists(outdex):
-        os.remove(outdex)
-    sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', smali_dir, '-o', outdex])
-    new_dex = open(outdex, 'rb').read()
-    print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(new_dex)))
+        print('[4/7] 注入 AudioProbe')
+        patch_probe(smali_dir)
+
+        print('[5/7] 重打 dex + 编译 ext dex')
+        outdex = os.path.join(WORK, 'patched.dex')
+        if os.path.exists(outdex):
+            os.remove(outdex)
+        sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', smali_dir, '-o', outdex])
+        new_dex = open(outdex, 'rb').read()
+        print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(new_dex)))
 
     # ★ 1.205：VideoViewV2 在另一个 dex（classes2），g0 的 skip 强制要在那边改。
     #   做法：反汇编那个 dex → 注入 g0 → 重打，和 PlayerServiceV2 那轮分开处理。
@@ -412,15 +424,20 @@ def cmd_build():
         vtmp = os.path.join(WORK, 'vv2.dex')
         open(vtmp, 'wb').write(vv2_raw)
         sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', vtmp, '-o', vdir])
-        if patch_g0_force(vdir):
-            patch_select_track(vdir)
-            vout = os.path.join(WORK, 'vv2-patched.dex')
-            if os.path.exists(vout):
-                os.remove(vout)
-            sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', vdir, '-o', vout])
-            g0_dex = vv2_dex
-            g0_new_dex = open(vout, 'rb').read()
-            print('  %s: %d -> %d bytes' % (vv2_dex, len(vv2_raw), len(g0_new_dex)))
+        # release 不碰 classes2（没有任何注入），保持原样
+        if not RELEASE:
+            changed = patch_g0_force(vdir)
+            changed = patch_select_track(vdir) or changed
+            if changed:
+                vout = os.path.join(WORK, 'vv2-patched.dex')
+                if os.path.exists(vout):
+                    os.remove(vout)
+                sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', vdir, '-o', vout])
+                g0_dex = vv2_dex
+                g0_new_dex = open(vout, 'rb').read()
+                print('  %s: %d -> %d bytes' % (vv2_dex, len(vv2_raw), len(g0_new_dex)))
+        else:
+            print('  release 模式：classes2 不注入（g0/selectTrack 观察点已移除）')
     else:
         print('  VideoViewV2 和 PlayerServiceV2 同 dex，跳过 g0 注入')
 
