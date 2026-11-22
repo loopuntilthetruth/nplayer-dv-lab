@@ -337,7 +337,6 @@ public final class RotExt {
         }
         return w;
     }
-
     /** VideoViewV2.g0 入口：返回（必要时对调后的）落屏高。 */
     public static int rectH(View view, int w, int h) {
         State st = sStates.get(view);
@@ -345,7 +344,54 @@ public final class RotExt {
         if (rot == 90 || rot == 270) {
             return w;
         }
+        // rot=0/180：矩形比例明显不对时按视频实际比例纠正（1.203）
+        int[] fixed = fixAspect(st, w, h);
+        if (fixed != null) {
+            return fixed[1];
+        }
         return h;
+    }
+
+    /**
+     * 1.203：矩形比例纠正。
+     *
+     * 现象（OPPO PKJ110 + 3840x1604 的 mkv，实测）：
+     *   g0 先后被调两次 —— 先 1440x601（正确，=1440*1604/3840），
+     *   再 1440x3168（= 容器满高，比例 0.45，视频实际 2.39:1）。
+     *   rot=0 时我们原样返回，所以 3168 是 native/布局层自己算歪的。
+     *
+     * 这里不去猜 native 为什么算歪，只做一件事：**当给出的矩形比例和视频
+     * 实际比例严重不符时，按视频比例重算**。判据用容差 12%，
+     * 正常缩放（含 letterbox/pillarbox）不会偏离这么远。
+     *
+     * 只在 rot==0/180 时介入；90/270 走原有的宽高对调路径，不碰。
+     *
+     * @return 纠正后的 {w, h}；不需要纠正时返回 null
+     */
+    private static int[] fixAspect(State st, int w, int h) {
+        if (st == null || st.rawW <= 0 || st.rawH <= 0) {
+            return null;
+        }
+        if (w <= 0 || h <= 0) {
+            return null;
+        }
+        double videoAspect = (double) st.rawW / (double) st.rawH;
+        double rectAspect = (double) w / (double) h;
+        double err = Math.abs(rectAspect - videoAspect) / videoAspect;
+        if (err <= 0.12) {
+            return null; // 比例基本对，不插手
+        }
+        // 保持宽度，按视频比例算高
+        int nh = (int) Math.round(w / videoAspect);
+        if (nh <= 0) {
+            return null;
+        }
+        log("fixAspect " + w + "x" + h + " -> " + w + "x" + nh
+                + " (video=" + st.rawW + "x" + st.rawH
+                + " rect=" + String.format(java.util.Locale.US, "%.3f", rectAspect)
+                + " want=" + String.format(java.util.Locale.US, "%.3f", videoAspect)
+                + " err=" + String.format(java.util.Locale.US, "%.1f%%", err * 100) + ")");
+        return new int[]{w, nh};
     }
 
     // ------------------------------------------------- 旋转按钮（屏幕方向循环）
@@ -1121,7 +1167,19 @@ public final class RotExt {
 
     private static void logRect(View view, int w, int h, int rot) {
         State st = sStates.get(view);
-        String sig = w + "x" + h + "@" + rot;
+        // 1.202：记录入参（native 算出的矩形）+ view 实际尺寸 + 当前缩放模式，
+        // 才能分清「native 给的矩形本身不对」还是「布局层又把它改了」。
+        int vm = -1;
+        try {
+            Method g = view.getClass().getMethod("getScalingMode");
+            Object o = g.invoke(view);
+            if (o instanceof Integer) {
+                vm = (Integer) o;
+            }
+        } catch (Throwable ignored) {
+        }
+        String sig = w + "x" + h + "@" + rot + "m" + vm
+                + "v" + view.getWidth() + "x" + view.getHeight();
         if (st != null && sig.equals(st.lastRectSig)) {
             return; // 同样的矩形不重复打（1.92 教训：每帧打会被系统限流丢日志）
         }
@@ -1131,14 +1189,16 @@ public final class RotExt {
         // 1.99：完整历史进环形缓冲（step 诊断文件导出，定位拉伸用）
         synchronized (sRectLog) {
             sRectLog.addLast("rect=" + w + "x" + h + " rot=" + rot
-                    + " total=" + totalRot(st)
+                    + " total=" + totalRot(st) + " mode=" + vm
                     + " container=" + view.getWidth() + "x" + view.getHeight());
             while (sRectLog.size() > 40) {
                 sRectLog.removeFirst();
             }
         }
         log("g0 rect=" + w + "x" + h + " rot=" + rot
-                + " container=" + view.getWidth() + "x" + view.getHeight());
+                + " mode=" + vm
+                + " container=" + view.getWidth() + "x" + view.getHeight()
+                + " raw=" + (st == null ? "?" : (st.rawW + "x" + st.rawH)));
     }
 
     private static void setSurfaceRotation(View host, int rot) {
