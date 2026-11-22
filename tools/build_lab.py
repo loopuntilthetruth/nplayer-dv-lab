@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.204.apk"
-MOD_VER = "1.204-lab"
+OUT_NAME = "nplayer-lab-1.205.apk"
+MOD_VER = "1.205-lab"
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -249,6 +249,58 @@ def strip_and_rebuild_dex(inner_bytes, dex_name, drop_prefixes):
     return nd
 
 
+def patch_g0_force(smali_dir):
+    """VideoViewV2.g0(IIZ)V 入口：记录原始 z，并把 z 强制改成 false。
+
+    g0 的语义（1.8.0.7 反编译确认）：
+        public void g0(int w, int h, boolean skip) {
+            if (skip) return;              // ★ skip=true 直接跳过，沿用上次尺寸
+            layoutParams.width = w;
+            layoutParams.height = h;
+            layoutParams.topMargin = (getHeight() - h) / 2;   // 自己会居中
+            ...
+        }
+
+    横屏满屏的怀疑：从竖屏转横屏时上层传 skip=true，g0 什么都不做，
+    画面沿用竖屏算出的 1440x601，被 SurfaceView 拉伸铺满 3168x1440。
+
+    这个补丁做两件事：
+      1. 把 p3(skip) 强制置 false，让每次都能重算
+      2. 把原始 skip 值记进日志，确认上面那个怀疑对不对
+    """
+    target = 'com/newin/nplayer/media/widget/VideoViewV2.smali'
+    p = os.path.join(smali_dir, target)
+    if not os.path.exists(p):
+        print('  [g0] %s 不在这个 dex，跳过' % target)
+        return False
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-G0-FORCE' in src:
+        print('  [g0] 已是补丁态，跳过')
+        return True
+
+    sig = '.method protected g0(IIZ)V'
+    i = src.find(sig)
+    if i < 0:
+        print('  [g0] 未找到 %s，跳过' % sig)
+        return False
+
+    # 在 .registers 之后插入，此时 p3 还活着
+    reg = src.find('.registers', i)
+    j = src.find('\n', reg)
+    # 需要把原始 z 传出去观察，再清零。用 v0 做临时（g0 原体第一个局部变量也是 v0，
+    # 但这里在方法最开头，v0 还没被赋值，安全）。
+    inject = (
+        '\n    # [PATCH-G0-FORCE] 记录原始 skip 并强制 false（1.205）\n'
+        '    invoke-static {p1, p2, p3}, Lext/RotExt;->onG0(IIZ)V\n'
+        '\n'
+        '    const/4 p3, 0x0\n'
+    )
+    new = src[:j + 1] + inject + src[j + 1:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new)
+    print('  [g0] 已注入：强制 skip=false + 记录原始值')
+    return True
+
+
 def patch_probe(smali_dir):
     p = os.path.join(smali_dir, PROBE_CLASS)
     if not os.path.exists(p):
@@ -308,6 +360,33 @@ def cmd_build():
     new_dex = open(outdex, 'rb').read()
     print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(new_dex)))
 
+    # ★ 1.205：VideoViewV2 在另一个 dex（classes2），g0 的 skip 强制要在那边改。
+    #   做法：反汇编那个 dex → 注入 g0 → 重打，和 PlayerServiceV2 那轮分开处理。
+    vv2_dex = find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/media/widget/VideoViewV2;')
+    g0_dex = None
+    g0_new_dex = None
+    if vv2_dex != dex_name:
+        print('  VideoViewV2 在 %s，单独反汇编注入 g0' % vv2_dex)
+        with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+            vv2_raw = z.read(vv2_dex)
+        vdir = os.path.join(WORK, 'smali-vv2')
+        if os.path.isdir(vdir):
+            shutil.rmtree(vdir, ignore_errors=True)
+        os.makedirs(vdir, exist_ok=True)
+        vtmp = os.path.join(WORK, 'vv2.dex')
+        open(vtmp, 'wb').write(vv2_raw)
+        sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', vtmp, '-o', vdir])
+        if patch_g0_force(vdir):
+            vout = os.path.join(WORK, 'vv2-patched.dex')
+            if os.path.exists(vout):
+                os.remove(vout)
+            sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', vdir, '-o', vout])
+            g0_dex = vv2_dex
+            g0_new_dex = open(vout, 'rb').read()
+            print('  %s: %d -> %d bytes' % (vv2_dex, len(vv2_raw), len(g0_new_dex)))
+    else:
+        print('  VideoViewV2 和 PlayerServiceV2 同 dex，跳过 g0 注入')
+
     # ★ 关键：RotExt 旧版在 classes2.dex，新版编进 classes4.dex。
     #   同名类共存时 ART 取先出现的 —— classes2 在前，旧版会赢，改动全白做。
     #   所以必须把 classes2 里的 ext/RotExt* 全部删掉。
@@ -342,6 +421,8 @@ def cmd_build():
                 data = new_dex
             elif item.filename == rot_dex:
                 data = stripped_dex
+            elif g0_dex and item.filename == g0_dex:
+                data = g0_new_dex
             # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
             # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
             zout.writestr(item, data)

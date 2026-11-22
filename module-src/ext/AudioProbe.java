@@ -151,24 +151,79 @@ public final class AudioProbe {
         Log.i(TAG, s);
         if (sFileBroken) return;
         try {
-            java.io.File dir = new java.io.File("/sdcard/Download");
-            if (!dir.exists()) dir = new java.io.File("/storage/emulated/0/Download");
-            java.io.File f = new java.io.File(dir, FILE);
-            if (f.exists() && f.length() > MAX_BYTES) {
-                // 超过上限就截断重来，避免无限增长
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+            // ★ 必须用 MediaStore。Android 10+ 的 scoped storage 下，
+            //   直接 FileWriter("/sdcard/Download/...") 会静默失败
+            //   （1.204 之前就是这么写的，用户说"手机里没有 eac3.txt"）。
+            //   RotExt 用的是 MediaStore，所以它的 nplab-smb.txt 一直能拿到。
+            android.content.Context ctx = appContext();
+            if (ctx == null) {
+                Log.w(TAG, "拿不到 Context，只走 logcat");
+                return;
             }
-            java.io.FileWriter w = new java.io.FileWriter(f, true);
-            try {
-                w.write(s);
-                w.write('\n');
-            } finally {
-                w.close();
+            byte[] data = s.getBytes("UTF-8");
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues cv = new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, FILE);
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                cv.put("relative_path", "Download/");
+                android.net.Uri uri = ctx.getContentResolver().insert(
+                        android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) {
+                    sFileBroken = true;
+                    Log.w(TAG, "MediaStore insert 返回 null");
+                    return;
+                }
+                java.io.OutputStream os = ctx.getContentResolver().openOutputStream(uri);
+                if (os == null) {
+                    sFileBroken = true;
+                    Log.w(TAG, "openOutputStream 返回 null");
+                    return;
+                }
+                os.write(data);
+                os.close();
+            } else {
+                java.io.File f = new java.io.File(
+                        android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS), FILE);
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                fos.write(data);
+                fos.close();
             }
         } catch (Throwable t) {
             sFileBroken = true;
             Log.w(TAG, "写文件失败（后续只走 logcat）: " + t);
         }
+    }
+
+    /**
+     * 拿 Application Context。
+     * AudioProbe 由 smali 注入到 PlayerServiceV2.l0，拿不到 this；
+     * 用 ActivityThread.currentApplication() 反射取，这是最稳的方式。
+     */
+    private static android.content.Context sApp;
+
+    private static android.content.Context appContext() {
+        if (sApp != null) return sApp;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method m = at.getMethod("currentApplication");
+            Object o = m.invoke(null);
+            if (o instanceof android.content.Context) {
+                sApp = (android.content.Context) o;
+            }
+        } catch (Throwable ignored) {
+        }
+        if (sApp == null) {
+            try {
+                Class<?> at = Class.forName("android.app.AppGlobals");
+                java.lang.reflect.Method m = at.getMethod("getInitialApplication");
+                Object o = m.invoke(null);
+                if (o instanceof android.content.Context) {
+                    sApp = (android.content.Context) o;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return sApp;
     }
 }

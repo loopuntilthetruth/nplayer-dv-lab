@@ -327,6 +327,31 @@ public final class RotExt {
 
     // ---------------------------------------------------------- g0（落屏矩形）
 
+    /**
+     * 1.205：g0 入口旁路记录（不改变矩形，只观察）。
+     *
+     * g0(int w, int h, boolean skip) 里 skip=true 会直接 return，
+     * 画面沿用上次尺寸。转屏时若上层传 skip=true，就会出现
+     * 「竖屏算的 1440x601 被拉伸铺满横屏 3168x1440」。
+     *
+     * 这里只记录，实际强制 false 的动作在 smali 里做（const/4 p3, 0x0）。
+     */
+    public static void onG0(int w, int h, boolean skip) {
+        try {
+            String sig = w + "x" + h + "@skip=" + skip;
+            synchronized (sRectLog) {
+                if (sig.equals(sLastG0Sig)) {
+                    return;
+                }
+                sLastG0Sig = sig;
+            }
+            log("g0-in w=" + w + " h=" + h + " skip=" + skip);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String sLastG0Sig;
+
     /** VideoViewV2.g0 入口：返回（必要时对调后的）落屏宽（1.93 已验证语义）。 */
     public static int rectW(View view, int w, int h) {
         State st = sStates.get(view);
@@ -1206,7 +1231,10 @@ public final class RotExt {
         log("g0 rect=" + w + "x" + h + " rot=" + rot
                 + " mode=" + vm
                 + " container=" + view.getWidth() + "x" + view.getHeight()
-                + " raw=" + (st == null ? "?" : (st.rawW + "x" + st.rawH)));
+                + " raw=" + (st == null ? "?" : (st.rawW + "x" + st.rawH))
+                + " aspect=" + String.format(java.util.Locale.US, "%.3f", h > 0 ? (double) w / h : 0)
+                + " vs " + (st == null || st.rawH <= 0 ? "?"
+                            : String.format(java.util.Locale.US, "%.3f", (double) st.rawW / st.rawH)));
     }
 
     private static void setSurfaceRotation(View host, int rot) {
