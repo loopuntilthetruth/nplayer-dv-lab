@@ -40,6 +40,14 @@ public final class AudioProbe {
     /** smali 注入点（PlayerServiceV2.l0）。参数是 nPlayer 的 MediaPlayer。 */
     public static void onAudio(Object mp) {
         try {
+            // ★ 1.208 实验：先把音频输出强制成立体声 downmix，再看 eac3 是否变 enabled。
+            //
+            // 依据：实测该片 eac3 是 6 声道（channel=6），enabled=false，
+            // 且 logcat 里从头到尾没有任何音频解码器被创建 —— 说明不是解码失败，
+            // 而是根本没进入解码。一个常见原因是多声道在非 SPDIF 输出下被主动跳过。
+            // setAudioOutputStereoDownmix 是现成的静态 native 接口，改一次即可。
+            ensureStereoDownmix();
+
             StringBuilder sb = new StringBuilder(2048);
             sb.append("\n===== audio probe =====");
 
@@ -79,30 +87,27 @@ public final class AudioProbe {
                 sb.append("\n  isSPDIFOutput: ").append(t);
             }
 
-            // ★ 1.207：直接打印 native 给的原始 JSON（getTrackNative）。
-            //   TrackInfo.init() 是从这段 JSON 里读 "enabled"，所以这里能看到
-            //   native 到底报了什么，而不是经过 TrackInfo 包装后的结果。
+            // ★ 1.207/1.208：直接打印 native 给的原始 JSON（getTrackNative）。
+            //   TrackInfo.init() 从这段 JSON 里读 "enabled"，这里能看到 native 的原话。
+            //
+            //   1.207 这里输出为空：getTrackCountNative/getTrackNative 定义在
+            //   NewinMediaPlayer 上，而 mp.getClass() 是 MediaPlayer（包装类），
+            //   反射找不到、异常又被 catch 吞了。1.208 改成查整个继承链 + 打异常。
             sb.append("\n  --- getTrackNative 原始 JSON ---");
             try {
-                Method cntM = null;
-                Class<?> k = c;
-                while (k != null && cntM == null) {
-                    try { cntM = k.getDeclaredMethod("getTrackCountNative"); }
-                    catch (NoSuchMethodException e) { k = k.getSuperclass(); }
-                }
-                if (cntM != null) {
-                    cntM.setAccessible(true);
+                Method cntM = findMethodDeep(c, "getTrackCountNative");
+                if (cntM == null) {
+                    sb.append("\n  !! 找不到 getTrackCountNative");
+                } else {
                     int n = (Integer) cntM.invoke(mp);
                     sb.append("\n  trackCountNative=").append(n);
-                    Method gtM = null;
-                    k = c;
-                    while (k != null && gtM == null) {
-                        try { gtM = k.getDeclaredMethod("getTrackNative", int.class); }
-                        catch (NoSuchMethodException e) { k = k.getSuperclass(); }
-                    }
-                    if (gtM != null) {
-                        gtM.setAccessible(true);
-                        for (int i = 0; i < n; i++) {
+                    Method gtM = findMethodDeep(c, "getTrackNative", int.class);
+                    if (gtM == null) {
+                        sb.append("\n  !! 找不到 getTrackNative");
+                    } else {
+                        // 只打前几条（视频+音频），字幕太多没意义
+                        int lim = Math.min(n, 3);
+                        for (int i = 0; i < lim; i++) {
                             try {
                                 String js = (String) gtM.invoke(mp, i);
                                 sb.append("\n  [").append(i).append("] ").append(js);
@@ -110,6 +115,7 @@ public final class AudioProbe {
                                 sb.append("\n  [").append(i).append("] ERR ").append(t);
                             }
                         }
+                        if (n > lim) sb.append("\n  ... 共 ").append(n).append(" 条");
                     }
                 }
             } catch (Throwable t) {
@@ -194,6 +200,45 @@ public final class AudioProbe {
             emit(sb);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 1.208 实验：把音频输出设为立体声 downmix（只设一次）。
+     *
+     * 目的：验证「多声道在非直通输出下被跳过」这个假设。
+     * 若设完 eac3 变 enabled=true，说明就是它；若没变，说明是解码器问题。
+     * 两类结论的后续动作完全不同，所以这一步很值。
+     */
+    private static volatile boolean sDownmixTried = false;
+
+    private static void ensureStereoDownmix() {
+        if (sDownmixTried) return;
+        sDownmixTried = true;
+        try {
+            Class<?> c = Class.forName("com.newin.nplayer.media.MediaPlayer");
+            Method m = c.getMethod("setAudioOutputStereoDownmix", boolean.class);
+            m.invoke(null, Boolean.TRUE);
+            Log.i(TAG, "setAudioOutputStereoDownmix(true) 已调用");
+        } catch (Throwable t) {
+            Log.w(TAG, "setAudioOutputStereoDownmix 失败: " + t);
+        }
+    }
+
+    /** 沿继承链找方法（含 private），找不到返回 null。 */
+    private static Method findMethodDeep(Class<?> c, String name, Class<?>... params) {
+        Class<?> k = c;
+        while (k != null) {
+            try {
+                Method m = k.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException e) {
+                k = k.getSuperclass();
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
     }
 
     /** 无参方法调用，兼容父类声明（nPlayer 的实现类可能不覆写）。 */

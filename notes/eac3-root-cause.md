@@ -259,3 +259,46 @@ return isSPDIFOutput();                        // ← 也是 false
 
 补充：转屏后 `mode` 从 1 变成 3（`toggleScreen` 在 1/3/2 间循环），
 但不管 mode 是几，判据都是「矩形比例 == 视频比例」，与 mode 无关。
+
+---
+
+## ★★★ 关键转折：音频解码器从未被创建（2026-11-22 18:13）
+
+`nplayer-diag (20).txt` 全文里，「实际创建的解码器组件」只有两处，全是 HEVC：
+
+```
+CCodec: allocate(c2.qti.hevc.decoder)
+CCodec: Created component [c2.qti.hevc.decoder]
+CCodec: allocate(c2.qti.hevc.decoder)
+CCodec: Created component [c2.qti.hevc.decoder]
+```
+
+**没有任何音频解码器，连 AudioTrack 都没有。**
+
+### 这推翻了「解码器创建失败后回滚」的假设
+
+不是「尝试建 eac3 解码器 → 失败 → enabled 回滚为 false」，
+而是 **nPlayer 压根没进入音频解码阶段**。`enabled=false` 是更早的决策结果。
+
+再结合探针数据：
+```
+selectedAudioStreamIndex=1        ← native 说选中了索引 1
+[1] name=eac3 enabled=false       ← 但这条是 disabled
+```
+
+这两个状态本身矛盾：选中了却不启用。
+说明 native 侧「选中 → 尝试启用 → 启用不了 → 保持 disabled」，但没走到建解码器。
+
+### 可能的跳过条件（未验证）
+
+1. 6 声道 + 非 SPDIF 输出 → 被主动跳过（1.208 正在测这个）
+2. 需要 license 才能启用的编码（DTS 有 installDTSDecoderLicense，Dolby 没找到对应接口）
+3. 某个 openState 判定里对 eac3 硬编码了排除
+
+### 1.207 的插桩缺陷（已修）
+
+`getTrackNative 原始 JSON` 那一段输出为空。原因：
+`getTrackCountNative` / `getTrackNative` 定义在 `NewinMediaPlayer` 上，
+而 `mp.getClass()` 拿到的是 `MediaPlayer`（包装类），
+原来的查找只走父类链、且异常被 catch 吞掉。
+1.208 改成 `findMethodDeep`（getDeclaredMethod + 逐级父类）+ 显式打异常。
