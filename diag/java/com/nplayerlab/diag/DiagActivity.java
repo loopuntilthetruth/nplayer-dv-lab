@@ -168,7 +168,12 @@ public class DiagActivity extends Activity {
         MediaCodec c = null;
         try {
             c = MediaCodec.createDecoderByType(mime);
-            line("    createDecoderByType: OK -> " + c.getName());
+            String got = c.getName();
+            line("    createDecoderByType: OK -> " + got);
+            // 没声明却创建成功，且拿到的是别的解码器 → 厂商伪装。
+            if (declared.isEmpty()) {
+                line("      !! 未声明但创建成功，实际落到 " + got + "（厂商伪装，可用）");
+            }
         } catch (Throwable t) {
             line("    createDecoderByType: 失败 -> " + t.getClass().getSimpleName()
                     + ": " + t.getMessage());
@@ -266,37 +271,63 @@ public class DiagActivity extends Activity {
 
     private void verdict() {
         boolean eac3Declared = isDeclared("audio/eac3");
-        boolean eac3Creatable = isCreatable("audio/eac3");
-        line("audio/eac3  声明=" + eac3Declared + "  可创建=" + eac3Creatable);
+        String eac3Name = creatableName("audio/eac3");
+        boolean eac3Creatable = eac3Name != null;
+        line("audio/eac3  声明=" + eac3Declared + "  可创建=" + eac3Creatable
+                + (eac3Name != null ? "  (" + eac3Name + ")" : ""));
 
         boolean dvDeclared = isDeclared("video/dolby-vision");
-        boolean dvCreatable = isCreatable("video/dolby-vision");
-        line("video/dolby-vision 声明=" + dvDeclared + "  可创建=" + dvCreatable);
+        String dvActualName = creatableName("video/dolby-vision");
+        boolean dvCreatable = dvActualName != null;
+        line("video/dolby-vision 声明=" + dvDeclared + "  可创建=" + dvCreatable
+                + (dvActualName != null ? "  (" + dvActualName + ")" : ""));
+
+        // DV 的「假成功」判定：MIME 没声明，却创建出了 HEVC 解码器。
+        // 说明厂商把 DV 塞进 HEVC 解码器，framework 不单独注册 MIME —— 这是能用的。
+        boolean dvMasquerade = !dvDeclared && dvCreatable
+                && dvActualName != null && dvActualName.toLowerCase(Locale.US).contains("hevc");
+        if (dvMasquerade) {
+            line("检测: DV MIME 未声明但落到 HEVC 解码器 → 厂商侧 DV 硬解可用（伪装型）");
+        }
 
         sb.append('\n');
-        if (!eac3Declared) {
-            line("【EAC3】系统完全没有 audio/eac3 解码器。");
+        if (!eac3Declared && !eac3Creatable) {
+            line("【EAC3】系统完全没有 audio/eac3 解码器（声明无、创建 NAME_NOT_FOUND）。");
             line("  → nPlayer 的 AndroidMediaCodecAudioDecoder 必失败；");
             line("  → 关键变成「它有没有回退到 FFmpegAudioDecoder」。");
             line("  → 下一步做 nPlayer 内的 native 侧日志，确认走没走到软解。");
-        } else if (!eac3Creatable) {
+        } else if (!eac3Declared && eac3Creatable) {
+            line("【EAC3】★ MIME 未声明但能创建（" + eac3Name + "）—— 与 DV 同款伪装。");
+            line("  → 让 nPlayer 用原 MIME 请求即可，不用软解。");
+        } else if (eac3Declared && !eac3Creatable) {
             line("【EAC3】声明有解码器但创建失败 —— 实现/实例/权限问题。");
             line("  → 试 stop 掉占用实例后重测；若仍失败，仍需软解兜底。");
         } else {
-            line("【EAC3】系统解码器可用。nPlayer 无声另有原因：");
+            line("【EAC3】系统解码器可用（" + eac3Name + "）。nPlayer 无声另有原因：");
             line("  → 查直通(spdifOutput)是否被开、音频渲染器、音轨选择逻辑。");
         }
 
         sb.append('\n');
-        if (!dvDeclared) {
-            line("【DV】系统没有 video/dolby-vision 解码器。");
-            line("  → 任何 app 都无法用系统 DV 通路，nPlayer 也就无从谈起。");
-            line("  → DV Profile 5 在这台机器上无解；P8.x 只能靠 HEVC 基础层。");
-        } else if (!dvCreatable) {
-            line("【DV】声明有但创建失败，需要看是不是被系统播放器独占或厂商限制。");
+        if (!dvDeclared && !dvCreatable) {
+            line("【DV】系统既没声明、也创建不出 video/dolby-vision 解码器。");
+            line("  → 这台机器没有 DV 硬解通路，nPlayer 里做什么都没用。");
+            line("  → DV Profile 5 无解；P8.x 只能靠 HEVC 基础层 + HDR10 兼容层。");
+        } else if (!dvDeclared && dvCreatable) {
+            // ★ 最有价值的情况：MIME 未声明，但厂商 codec 实际接得住。
+            // 实测在 SM8650 上 createDecoderByType("video/dolby-vision") 会返回
+            // c2.qti.hevc.decoder —— 高通把 DV 塞进 HEVC 解码器，只在 framework
+            // 层不给 DV 单独注册 MIME。这种机器 DV 硬解是能用的。
+            line("【DV】★ MIME 未声明，但能创建出解码器（" + dvActualName + "）。");
+            line("  → 厂商把 DV 能力塞在 HEVC 解码器里，framework 不单独注册 MIME。");
+            line("  → 这意味着：只要让 nPlayer 用 video/dolby-vision 去建解码器，");
+            line("     DV Profile 5 大概率能正常出图。这是可做的。");
+            line("  → 落地方式：native 层 hook AMediaCodec_createDecoderByType，");
+            line("    检测到 DV 片源（dvcC/dvvC box）时把 MIME 改写成 video/dolby-vision。");
+        } else if (dvDeclared && !dvCreatable) {
+            line("【DV】声明有但创建失败，可能是被系统播放器独占或厂商限制。");
         } else {
-            line("【DV】系统 DV 解码器可用。nPlayer 缺的是 MIME（表里没有 video/dolby-vision），");
-            line("  → 有改造价值：让它对 DV 片源申请这个 MIME。");
+            line("【DV】系统 DV 解码器完整可用（" + dvActualName + "）。");
+            line("  → nPlayer 缺的只是 MIME，改造价值最高。");
         }
     }
 
@@ -314,12 +345,17 @@ public class DiagActivity extends Activity {
     }
 
     private boolean isCreatable(String mime) {
+        return creatableName(mime) != null;
+    }
+
+    /** 创建成功就返回解码器名，失败返回 null。判定需要这个名字。 */
+    private String creatableName(String mime) {
         MediaCodec c = null;
         try {
             c = MediaCodec.createDecoderByType(mime);
-            return c != null;
+            return c == null ? null : c.getName();
         } catch (Throwable t) {
-            return false;
+            return null;
         } finally {
             if (c != null) try { c.release(); } catch (Throwable ignored) { }
         }

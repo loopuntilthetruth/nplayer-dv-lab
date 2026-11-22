@@ -1,0 +1,146 @@
+# EAC3 根因定位（2026-11-22 静态分析）
+
+## 结论一句话
+
+**FFmpeg 侧完全正常（eac3 解码器已编入、已注册进 codec_list）。问题在 nPlayer 自有层，
+不在解码器本身。** 1.118「重编 FFmpeg」之所以必然失败，就是因为改错了地方。
+
+## 已排除的假设（都有判据）
+
+| 假设 | 判据 | 结果 |
+|---|---|---|
+| FFmpeg 编译时 disable 了 eac3 | 从 `libffmpeg.so` 的 `.rodata` 提取真实 configure 串 | **否**，一个 `--disable-decoder` 都没有 |
+| eac3 解码器符号缺失 | dynsym 导出 451 个 `ff_*_decoder` | **在**，`ff_eac3_decoder` @ 0xcc2c70 |
+| eac3 没注册进 codec_list | `.rela.dyn` 里 ABS64 且 symbol 指向它 → 写入地址 | **已注册**，写入 0xca3ac8（`.data.rel.ro`），与 h264(0xca3498)/aac(0xca39d0)/ac3(0xca39e8)/mlp(0xca3b48)/truehd(0xca3c30) 同一连续数组 |
+| codec_id 值不对 | 读 AVCodec 结构体：`ff_eac3_decoder` → name="eac3", type=1(音频), id=0x15028；对照 FFmpeg `codec_id.h` 枚举 | **正确**（AC3=0x15003, DTS=0x15004, MLP=0x15006, EAC3=0x15028, TRUEHD=0x1502f） |
+| nPlayer 没有软解类 | dynsym 查 `FFmpegAudioDecoder` | **有**，open(AudioCodecInfo,bool)@0x7e7ec、open(AVCodecContext*)@0x7e900、decode@0x7eb60 |
+| 硬解失败后不回退软解 | 反汇编 `AndroidMediaPlayer::new_audio_decoder`@0x39384 | **有回退**。流程：先 SPDIF → 再调基类 `MediaPlayerImpl::new_audio_decoder`（走 DTS/FFmpeg 链）→ 0x395e8 若拿到结果就返回，**根本不到 MediaCodec** |
+
+## 实际调用链（反汇编还原）
+
+```
+AndroidMediaPlayer::new_audio_decoder (android.so @0x39384)
+  ├─ 0x3948c  调 MediaPlayerImpl::new_audio_decoder  ← 先试软解链
+  ├─ 0x39494  enable_spdif_output_priv()  → SPDIF 分支（常关，手机无 HDMI）
+  ├─ 0x395e4  取上一步结果
+  ├─ 0x395e8  cbnz x22 → 0x39648  ★ 软解成功就直接用，返回
+  └─ 0x395ec  没拿到 → 再调一次 MediaPlayerImpl（兜底）
+      └─ 若仍失败 → 0x396c0  走 [x21,#0x510] 硬解工厂 = create_audio_decoder
+          create_audio_decoder (android.so @0x3c888, 80B) 无条件 new AndroidMediaCodecAudioDecoder
+```
+
+```
+MediaPlayerImpl::new_audio_decoder (core.so @0x9c32c)
+  ├─ 0x9c354  enable_spdif_output_priv → SPDIF(@0xdbd90)
+  ├─ 0x9c38c  读 CodecInfo[0x1c] 的 codec_id，与 0x15004 比较 → DTSAudioDecoder(@0x10d264)
+  ├─ 0x9c3f4  再次比较 0x15004
+  └─ 0x9c4b0  否则 → FFmpegAudioDecoder(@0x7e488) + open(@0x7e7ec)
+```
+
+```
+FFmpegAudioDecoder::open(AVCodecContext*)  (core.so @0x7e900)
+  0x7e930  ldr w0,[x22,#0x18]      ; AVCodecContext->codec_id
+  0x7e934  bl avcodec_find_decoder
+  0x7e938  cbz x20, 0x7eaf4        ; 找不到 → 失败返回
+  0x7e984  bl avcodec_open2
+```
+
+```
+avcodec_from_codec_info (core.so @0x7e2a8)
+  0x7e2d0  avcodec_alloc_context3(NULL)
+  0x7e310  CodecInfo[0x18] == 1  → 音频分支，把 codec_id 写进 AVCodecContext
+```
+
+## 弹窗「此编码解码器不受支持」的真正来源
+
+**不是** native 报错，是 Java 层主动弹的。资源名 `string/not_support_code`（0x7f0f0206）。
+`PlayerServiceV2.java:317`（V2 界面）：
+
+```java
+public void onAudioStreamChanged(MediaPlayer mp, int i) {
+    ...
+    String t0 = t0(mp);                                  // = trackInfo[selected].getName()
+    if (!K0(mp) && t0 != null) {
+        Toast.makeText(this, String.format("%s (%s)",
+            getString(R.string.not_support_code), t0.toUpperCase()), 0).show();
+    }
+}
+
+public boolean K0(MediaPlayer mp) {                       // :1779
+    int idx = mp.getSelectedAudioStreamIndex();
+    if (idx < 0) return true;
+    try {
+        if (mp.getTrackInfo().get(idx).isEnabled()) return true;   // ★ 音轨 enabled 就不报
+        return mp.isSPDIFOutput();
+    } catch (IndexOutOfBoundsException e) { return true; }
+}
+```
+
+即：**音轨 `isEnabled()` 为 false 且 SPDIF 未开 → 弹窗**。
+EAC3 解码器建不起来，音轨自然不 enabled，于是弹。
+
+## 下一步（需要真机验证）
+
+静态分析已经排除了「FFmpeg 缺解码器」和「无软解回退」两个假设。
+剩下唯一可能：**Demuxer 给出的 CodecInfo 里 codec_id 不是 0x15028**（比如填了 UNKNOWN=0，
+或填了 AC3 的 0x15003 但 payload 是 E-AC3），导致 `avcodec_find_decoder` 返回 NULL。
+
+## ★★ 1.118 换库失败的真正原因（新发现，推翻了「路径更深」的说法）
+
+对比原厂库与 1.118 重编库的**导出符号集**：
+
+| | 原厂 libffmpeg.so | 1.118 重编库 |
+|---|---|---|
+| 导出符号 | 5,611 | 5,422 |
+| **丢失的导出** | — | **319 个** |
+| 其中 BZ2（BZip2）函数 | 有 | **全丢**（35 个） |
+
+原厂库把 **BZip2 静态链进来并对外导出**（`BZ2_bzDecompress`、`BZ2_bzCompressInit`、
+`BZ2_bzRead` 等 35 个），配置串里对应 `--enable-bzlib`。nPlayer 的其他 so 依赖这些符号。
+
+重编库的 configure 虽然也有 `--enable-zlib`，但**没有 `--enable-bzlib`**
+（对比原厂串是 `--enable-zlib --enable-bzlib --enable-openssl --enable-libdav1d`，
+重编串只有 `--enable-zlib --disable-bzlib --disable-openssl --disable-libdav1d`）。
+
+→ 换库后 BZ2 符号消失，**加载期或运行期符号解析失败**，
+这才是「换库后 EAC3 仍无声、且看不到解码活动」的最可能解释。
+不是「nPlayer 音频选择路径更深」。
+
+### 最重要的推论：1.118 的实验结论不可信，需要重做
+
+原厂库本来就有完整 eac3 解码器（已注册进 codec_list，codec_id 正确）。
+所以**根本不需要换库** —— 1.117 就已经具备 EAC3 软解能力。
+
+要做的是找出为什么这个能力没被用上。而 1.118 那次「换库 → 仍无声」的结论，
+因为引入了一个残缺的库，**不能用来证明「软解路径不通」**。
+
+## 下一步（需要真机验证）
+
+静态分析已经排除：
+- ✗ FFmpeg 缺 eac3 解码器（完整在）
+- ✗ eac3 没注册（在 codec_list 里，446 项连续数组）
+- ✗ codec_id 不对（0x15028 与 FFmpeg 枚举一致）
+- ✗ 没有软解回退（`AndroidMediaPlayer::new_audio_decoder` 先走软解链）
+- ✗ 硬解器抢占（软解成功就直接返回，不到 MediaCodec）
+
+**剩下唯一没验证的：nPlayer 到底有没有走到 `FFmpegAudioDecoder`。**
+
+关键陷阱：**native 层不写 Android 日志**（`__android_log_print` 出现 0 次），
+所以「1.118 无解码活动日志」这个观察本身就是无效证据 —— 它压根不产生日志。
+
+验证手段（按可靠性排序）：
+
+1. **在 1.117 上直接播 EAC3**（不带任何换库）。如果 1.117 就有声音，
+   那整件事是个乌龙，1.118 的换库反而把它弄坏了。
+2. **用 `dumpsys media.metrics` 看音频输出**：能看出有没有解码、采样率、声道数。
+3. **Java 层插桩**：在 `PlayerServiceV2$c.onAudioStreamChanged` 里打印
+   `trackInfo.getName()` 和 `isEnabled()`，看 nPlayer 认为音轨是什么、有没有启用。
+   这个最安全（纯 smali 注入，不碰 native）。
+
+## 环境备忘
+
+- 反汇编：`ffmpeg-build/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-objdump.exe`
+- 读 ELF 符号：`llvm-readelf.exe --dyn-syms`
+- ABS64 重定位必须按 **符号索引**（`info>>32`）比对，不能用 addend —— 这点踩过坑
+- `.data.rel.ro` 里的指针在文件里是 0，必须按重定位表解析才能得到真实值
+- nPlayer native 层**不写 logcat**，所有「无日志」的观察都不能当证据

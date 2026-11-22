@@ -73,13 +73,10 @@ python tools/capture_eac3.py --watch --wait 25
 
 ## 当前判断（2026-11-22）
 
-### EAC3
+### ★ 1.117 本来就该有 EAC3 能力（推翻了稳定版结论）
 
-**稳定版记录的结论是错的。** 旧记录说：
-
-> nPlayer 自带 FFmpeg 显式 `--disable-decoder=eac3/truehd/mlp`（Dolby 授权规避）
-
-实际情况（直接从官方 `libffmpeg.so` 里提出来的 configure 串）：
+稳定版记录说 nPlayer 的 FFmpeg 显式 `--disable-decoder=eac3/truehd/mlp`。
+**这条是错的。** 从官方 `libffmpeg.so` 里提出真实 configure 串，一个 `--disable-decoder` 都没有：
 
 ```
 --disable-shared --disable-debug --disable-programs --disable-doc
@@ -89,39 +86,129 @@ python tools/capture_eac3.py --watch --wait 25
 --enable-zlib --enable-bzlib --enable-openssl --enable-libdav1d
 ```
 
-**一个 `--disable-decoder` 都没有。** 而且：
+而且 eac3 解码器**已注册进 codec_list**（`.data.rel.ro` 里 446 个连续槽位，间距全 8 字节），
+codec_id = 0x15028 与 FFmpeg 枚举一致。软解类 `FFmpegAudioDecoder` 完整存在。
 
-- `ff_eac3_decoder` / `ff_ac3_decoder` / `ff_truehd_decoder` / `ff_mlp_decoder`
-  四个符号全部导出，且都被 ABS64 重定位引用一次 = 已注册进 `codec_list[]`，
-  与 `ff_h264_decoder` 的注册状态完全同级。
-- `libnplayer.media.core.so` 里 `FFmpegAudioDecoder` 软解类完整存在。
-- 1.118 那次重编的库跟原厂库在解码器集合上**没有差异**，还少了 189 个符号
-  （原厂静态链了 BoringSSL/BZip2）。
+### ★ 1.118 换库失败的真正原因（不是「路径更深」）
 
-所以「重编 FFmpeg」这条路从一开始就不成立，1.118 失败是必然。
+对比原厂库与 1.118 重编库的**导出符号**：
 
-真正可疑的是：`libnplayer.media.android.so` 里的 `AndroidMediaCodecAudioDecoder`
-用 `AMediaCodec_createDecoderByType` 取 `audio/eac3`，国行机没这个解码器，
-而 **音频硬解开关在 JNI 层没有导出**（只有视频的），Java 关不掉，
-失败后似乎没有回退到 `FFmpegAudioDecoder`。
+| | 原厂 | 1.118 重编 |
+|---|---|---|
+| 导出符号 | 5,611 | 5,422 |
+| 丢失 | — | **319 个** |
+| 其中 BZip2 | 有 | **全丢（35 个）** |
 
-→ **诊断 APK 第一步就是验证这一环。**
+原厂把 BZip2 静态链进去并对外导出（`BZ2_bzDecompress` 等），
+重编的 configure 写的是 `--disable-bzlib`。换库后这些符号消失，
+**实验环境本身就是坏的**，所以「换库仍无声」不能证明「软解路径不通」。
 
-### Dolby Vision
+另外：**nPlayer native 层不写 logcat**（`__android_log_print` 出现 0 次），
+所以当时「无解码活动日志」这个观察**本身无效** —— 它压根不产生日志。
 
-旧结论方向对（P5 必须走系统 DV 解码器），但漏了最关键的一环：
+### 已排除的假设
 
-`libnplayer.media.android.so` 的全部 `video/*` MIME 里
-**没有 `video/dolby-vision`，也没有 `dvhe` / `dvh1`**。
-即 nPlayer 根本不具备向系统申请 DV 解码器的能力——DV 片源被当普通 HEVC 处理。
-P8.x 因为有 HDR10 兼容层所以看着正常，P5 就崩了。
+| 假设 | 结果 |
+|---|---|
+| FFmpeg 缺 eac3 | ✗ 完整存在 |
+| eac3 未注册 | ✗ 在 codec_list 里 |
+| codec_id 不对 | ✗ 0x15028 正确 |
+| 硬解失败无回退 | ✗ `AndroidMediaPlayer::new_audio_decoder` 先走软解链，成功就直接返回 |
+| 硬解器抢占 | ✗ 软解有结果就不到 MediaCodec |
 
-→ 如果诊断显示设备有 DV 解码器，那就有改造价值。
+## 操作步骤
+
+### 第 1 步：装 lab 包，播 EAC3，抓探针输出
+
+```bash
+python tools/build_lab.py build      # 60 秒左右
+python tools/build_lab.py verify
+adb install -r out/nplayer-lab-1.201.apk
+
+# 装好后在 nPlayer 里打开 EAC3 片源，播 10 秒
+adb logcat -s nplab:V
+# 或直接取文件：
+adb shell cat /sdcard/Download/nplab-eac3.txt
+```
+
+lab 包 = 1.117 原样 + 一个只读探针，挂在 `PlayerServiceV2.l0()`（音频直通判定入口）。
+它打印：
+- `getDecoderType()`（1=内置，2/3=UPnP）
+- `getSelectedAudioStreamIndex()` / `isSPDIFOutput()`
+- 每条音轨的 `name` / `enabled` / `MediaFormat`（含 mime、采样率、声道数）
+
+这三个值正好是 `K0()` 判断要不要弹「此编码解码器不受支持」的输入。
+
+### 判读表
+
+| 探针看到 | 含义 | 下一步 |
+|---|---|---|
+| 音轨 mime = `audio/eac3`，enabled=false | Demuxer 认得，但解码器没接管 | 查软解为何没成功 |
+| 音轨 mime 是别的（如 `audio/ac3`） | Demuxer 认错了 | 补 codec 映射 |
+| 有音轨但 `name` 为空/null | Demuxer 完全没识别 | 查 demuxer |
+| enabled=true 但没声音 | 解码成功，问题在渲染/输出 | 查 AudioTrack / 声道映射 |
+
+### 第 2 步（可选）：对比实验
+
+用手机自带的播放器播同一个 EAC3 文件。如果自带播放器也没声音，
+说明问题在系统层（无解码器且无软解），nPlayer 能修；如果自带播放器有声音，
+说明系统层有别的解码途径，可以从那边反推。
+
+## 施工纪律
+
+- 底座是 `nplayer/dist/nplayer-1.117.apk`（已打 Release 的稳定版），**只加探针，不改别的**。
+- 改动在**内层** `assets/lspatch/origin.apk` 的 classes.dex，外层 dex 不能动。
+- 新增的类放 `classes4.dex`（原版只有 classes~classes3，无冲突）。
+- **不做换库**。原厂库已经够了，先查清「为什么没用上」。
+
+### Dolby Vision（详见文末，EAC3 完成后再做）
+
+OPPO PKJ110 有独立 DV 解码器（P5+P8 都支持），值得做。
+realme RMX3800 没有，做不了。
 
 ## 硬约束
 
-1. 底座只用官方原版内层 APK（`nplayer/apk/inner1807/origin-1807.apk`）。
-   不要拿成品壳再套（1.7.7.7 有 Overlapped entries，LSPatch 直接拒）。
+1. 底座是 `nplayer/dist/nplayer-1.117.apk`。**不改 native so**，先让探针说话。
 2. 构建链沿用 1.117：JingMatrix LSPatch v1.2 + Java 21 + 16KB ELF 对齐。
 3. **工具链目录绝不入 git**（1.118 把 NDK 提交进历史，push 被 GitHub 拒的事故）。
-4. 别在 native 上做没验证过的补丁——先让诊断 APK 说话。
+4. 别在 native 上做没验证过的补丁。
+
+---
+
+## ⏸ Dolby Vision（EAC3 完成后再做）
+
+### OPPO PKJ110（SM8750 / Android 17）—— 能做
+
+诊断结果：
+
+```
+HDR types : DOLBY_VISION HDR10 HLG HDR10+
+DV 解码器 : c2.qti.dv.decoder            profiles: [0x20, 0x100]
+DV 解码器 : c2.qti.dv.decoder.secure     profiles: [0x20, 0x100]
+video/dolby-vision 声明=true 可创建=true
+```
+
+`0x20` = `DolbyVisionProfileDvheStn` = **Profile 5**
+`0x100` = `DolbyVisionProfileDvheSt` = **Profile 8**
+
+这台机器有独立的 DV 解码器，P5 和 P8 硬件都支持。
+而 nPlayer 的 MIME 表里没有 `video/dolby-vision`（`dolby-vision`/`dvhe`/`dvh1` 串一次都没有），
+所以 DV 片源被当普通 HEVC 喂进去 → P5 色彩错。
+
+**改造路径**：让 nPlayer 对 DV 片源申请 `video/dolby-vision`。
+- 识别 DV：解 `avcC`/`hvcC` 旁边的 `dvcC`/`dvvC` box，或读 DOVI configuration record
+- 换 MIME：native 层 `AMediaCodec_createDecoderByType` 处改写，
+  或在 `CodecInfo` 构造阶段把 mime 定成 DV
+
+### realme RMX3800（SM8650 / Android 16）—— 做不了
+
+```
+HDR types : HDR10 HLG HDR10+
+video/dolby-vision 声明=false
+全部含 dolby/dv 关键字的解码器：（无）
+```
+
+**注意诊断器的一个误报**：这台机器 `createDecoderByType("video/dolby-vision")`
+返回了 `c2.qti.hevc.decoder`（成功），但那是 `createDecoderByType` 的兜底行为落到了
+默认 HEVC 解码器，**不代表支持 DV** —— HDR 列表里没有 DOLBY_VISION，
+`dumpsys media.codec` 里也没有任何 dv 解码器。这台机器 P5 无解，P8 只能退回 HDR10 基础层。

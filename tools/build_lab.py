@@ -1,0 +1,316 @@
+"""nplayer-lab 构建：在 1.117 稳定版基础上，只注入 EAC3 音频探针。
+
+## 为什么从 1.117 的产物出发，而不是从官方原版重来
+
+稳定版 1.117 已经验证可用（旋转、授权、通知、硬解判定都通过），
+本实验只关心音频，没必要重做一遍那堆补丁。
+所以直接拿 1.117 的 dist APK 当底座，只往里塞一个 AudioProbe。
+
+## 塞什么
+
+在 `PlayerServiceV2$c.onAudioStreamChanged(MediaPlayer,int)` 入口插一句：
+
+    invoke-static {p1, p2}, Lext/AudioProbe;->onAudio(Ljava/lang/Object;I)V
+
+它会打三样东西（native 层不写 logcat，只能从 Java 层看）：
+  · getTrackInfo() 每条音轨的 name / enabled / MediaFormat
+  · getSelectedAudioStreamIndex() / isSPDIFOutput() / getDecoderType()
+  · 这三个值正好是 K0() 判断要不要弹「此编码解码器不受支持」的输入
+
+## 为什么不做换库
+
+1.118 换过库、失败了。本次复核发现那次换库**丢了 319 个导出符号、含全部 BZip2**，
+实验环境本身就是坏的，结论不可信。
+原厂库已经完整包含 eac3 解码器且已注册，先查清「为什么没用上」比换库有意义。
+
+用法：
+    python tools/build_lab.py build
+    python tools/build_lab.py verify
+"""
+import io
+import os
+import re
+import subprocess
+import sys
+import zipfile
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NP = r'D:/Documents/vibe_coding/nplayer'
+
+# 底座：1.117 正式版
+BASE_APK = os.path.join(NP, 'dist', 'nplayer-1.117.apk')
+WORK = os.path.join(LAB, 'build', 'lab')
+DIST = os.path.join(LAB, 'out')
+
+SDK = r'C:/Users/luoji/.workbuddy/binaries/android-sdk'
+BUILD_TOOLS = os.path.join(SDK, 'build-tools', '36.0.0')
+ANDROID_JAR = os.path.join(SDK, 'platforms', 'android-34', 'android.jar')
+JAVA_HOME = r'C:/Users/luoji/.workbuddy/binaries/java/jdk-17.0.2'
+JAVA = os.path.join(JAVA_HOME, 'bin', 'java.exe')
+D8 = os.path.join(BUILD_TOOLS, 'd8.bat')
+ZIPALIGN = os.path.join(BUILD_TOOLS, 'zipalign.exe')
+APKSIGNER = os.path.join(BUILD_TOOLS, 'apksigner.bat')
+KEYSTORE = os.path.join(SDK, 'debug.keystore')
+KS_PASS = 'android'
+KS_ALIAS = 'androiddebugkey'
+
+tools_dir = os.path.join(NP, '.tools')
+BAKSMALI = os.path.join(tools_dir, 'baksmali.jar')
+SMALI = os.path.join(tools_dir, 'smali.jar')
+
+EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
+
+OUT_NAME = 'nplayer-lab-1.201.apk'
+MOD_VER = '1.201-lab'
+
+# 注入点：PlayerServiceV2.l0(MediaPlayer)
+#
+# 为什么选它，而不是 onAudioStreamChanged：
+#   · onAudioStreamChanged 在 PlayerServiceV2$c（内部类），**在 classes2.dex**，
+#     而 PlayerServiceV2 本体在 classes.dex —— 两个 dex 分开，注入要处理两处。
+#   · l0() 就在 classes.dex 的 PlayerServiceV2 里，且它正是「音频直通/解码器判定」
+#     的执行点：里面读 getDecoderType()==1，再逐条音轨比对 AC3/EAC3/TRUEHD/DTS
+#     去决定 setSPDIFOutput。这正是我想观测的那段逻辑。
+#
+# 参数：p0 = PlayerServiceV2(this)，p1 = MediaPlayer
+PROBE_CLASS = 'com/newin/nplayer/PlayerServiceV2.smali'
+PROBE_METHOD = '.method private l0(Lcom/newin/nplayer/media/MediaPlayer;)V'
+PROBE_PATCH = '''
+    # [PATCH-AUDIOPROBE] 打印音轨与解码器状态（只读，不影响播放）
+    invoke-static {p1}, Lext/AudioProbe;->onAudio(Ljava/lang/Object;)V
+'''
+
+
+def sh(cmd, **kw):
+    print('  $', ' '.join(str(c) for c in cmd)[:200])
+    env = dict(os.environ)
+    env['JAVA_HOME'] = JAVA_HOME
+    env['PATH'] = os.path.join(JAVA_HOME, 'bin') + os.pathsep + env.get('PATH', '')
+    r = subprocess.run(cmd, capture_output=True, env=env, **kw)
+    out = (r.stdout or b'').decode('utf-8', 'replace')
+    err = (r.stderr or b'').decode('utf-8', 'replace')
+    if r.returncode != 0:
+        print('  !! failed rc=%d' % r.returncode)
+        for tag, s in (('stdout', out), ('stderr', err)):
+            if s.strip():
+                print('  %s: %s' % (tag, s[-3000:]))
+        raise SystemExit(1)
+    return out
+
+
+def read_zip_entry(zf_path, name):
+    import zipfile
+    with zipfile.ZipFile(zf_path) as z:
+        return z.read(name)
+
+
+INNER_ENTRY = 'assets/lspatch/origin.apk'
+
+
+def find_newin_dex(inner_apk_bytes):
+    """在**内层** origin.apk 里找到含 PlayerServiceV2 的 dex。
+
+    注意：1.117 是 LSPatch 双层包，外层 classes.dex 只有 12KB（loader），
+    真正的 nPlayer 在 assets/lspatch/origin.apk 里。改错层等于白干。
+    """
+    import zipfile
+    import io
+    with zipfile.ZipFile(io.BytesIO(inner_apk_bytes)) as z:
+        names = [n for n in z.namelist() if re.match(r'classes\d*\.dex$', n)]
+        for n in names:
+            if b'PlayerServiceV2' in z.read(n):
+                return n
+    raise SystemExit('内层没找到含 PlayerServiceV2 的 dex')
+
+
+def build_ext_dex():
+    cls = os.path.join(WORK, 'ext-classes')
+    dexdir = os.path.join(WORK, 'ext-dex')
+    os.makedirs(os.path.join(cls, 'ext'), exist_ok=True)
+    os.makedirs(dexdir, exist_ok=True)
+    # 清残留，避免 d8 打进上一轮的类
+    for f in os.listdir(os.path.join(cls, 'ext')):
+        if f.endswith('.class'):
+            os.remove(os.path.join(cls, 'ext', f))
+    srcs = [os.path.join(EXT_SRC, 'AudioProbe.java')]
+    sh([os.path.join(JAVA_HOME, 'bin', 'javac.exe'), '-encoding', 'UTF-8',
+        '-source', '8', '-target', '8', '-bootclasspath', ANDROID_JAR,
+        '-d', cls] + srcs)
+    classes = [os.path.join(cls, 'ext', f) for f in os.listdir(os.path.join(cls, 'ext'))
+               if f.endswith('.class')]
+    print('  ext classes:', len(classes))
+    sh([D8, '--min-api', '28', '--lib', ANDROID_JAR, '--output', dexdir] + classes)
+    return open(os.path.join(dexdir, 'classes.dex'), 'rb').read()
+
+
+def patch_probe(smali_dir):
+    p = os.path.join(smali_dir, PROBE_CLASS)
+    if not os.path.exists(p):
+        raise SystemExit('找不到 %s' % PROBE_CLASS)
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-AUDIOPROBE' in src:
+        print('  [probe] 已存在，跳过')
+        return
+    i = src.find(PROBE_METHOD)
+    if i < 0:
+        raise SystemExit('找不到方法 %s' % PROBE_METHOD)
+    # 在 .registers 行之后插入
+    j = src.find('\n', src.find('.registers', i))
+    if j < 0:
+        raise SystemExit('.registers 行没找到')
+    new = src[:j + 1] + PROBE_PATCH + src[j + 1:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new)
+    print('  [probe] 已注入 AudioProbe 调用')
+
+
+def cmd_build():
+    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(DIST, exist_ok=True)
+
+    if not os.path.exists(BASE_APK):
+        raise SystemExit('底座不存在: %s\n先确认 nplayer/dist/nplayer-1.117.apk 在' % BASE_APK)
+
+    print('[1/7] 取出内层 origin.apk')
+    inner_bytes = read_zip_entry(BASE_APK, INNER_ENTRY)
+    print('  内层 %.1f MB' % (len(inner_bytes) / 1024.0 / 1024.0))
+
+    print('[2/7] 定位含 PlayerServiceV2 的 dex（在内层）')
+    dex_name = find_newin_dex(inner_bytes)
+    print('  ->', dex_name)
+    import io
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+        dex = z.read(dex_name)
+
+    print('[3/7] 反汇编')
+    smali_dir = os.path.join(WORK, 'smali')
+    import shutil
+    if os.path.isdir(smali_dir):
+        shutil.rmtree(smali_dir, ignore_errors=True)
+    os.makedirs(smali_dir, exist_ok=True)
+    tmpdex = os.path.join(WORK, 'tmp.dex')
+    open(tmpdex, 'wb').write(dex)
+    sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
+
+    print('[4/7] 注入 AudioProbe')
+    patch_probe(smali_dir)
+
+    print('[5/7] 重打 dex + 编译 ext dex')
+    outdex = os.path.join(WORK, 'patched.dex')
+    if os.path.exists(outdex):
+        os.remove(outdex)
+    sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', smali_dir, '-o', outdex])
+    new_dex = open(outdex, 'rb').read()
+    print('  dex: %d -> %d bytes' % (len(dex), len(new_dex)))
+    ext_dex = build_ext_dex()
+    print('  ext dex:', len(ext_dex), 'bytes')
+
+    print('[6/7] 重建内层 + 外包装回')
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+        existing = set(n for n in z.namelist() if re.match(r'classes\d*\.dex$', n))
+    n = 2
+    while 'classes%d.dex' % n in existing:
+        n += 1
+    ext_name = 'classes%d.dex' % n
+    print('  ext dex 作为', ext_name)
+
+    new_inner = os.path.join(WORK, 'new-inner.apk')
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as zin, \
+            zipfile.ZipFile(new_inner, 'w', zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == dex_name:
+                data = new_dex
+            # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
+            # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
+            zout.writestr(item, data)
+        zout.writestr(ext_name, ext_dex)
+
+    unsigned = os.path.join(WORK, 'unsigned.apk')
+    with zipfile.ZipFile(BASE_APK) as zin, \
+            zipfile.ZipFile(unsigned, 'w', zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == INNER_ENTRY:
+                data = open(new_inner, 'rb').read()
+            zout.writestr(item, data)
+
+    print('[7/7] 对齐 + 签名')
+    aligned = os.path.join(WORK, 'aligned.apk')
+    sh([ZIPALIGN, '-f', '-p', '4', unsigned, aligned])
+    final = os.path.join(DIST, OUT_NAME)
+    if os.path.exists(final):
+        os.remove(final)
+    sh([APKSIGNER, 'sign', '--ks', KEYSTORE, '--ks-pass', 'pass:' + KS_PASS,
+        '--ks-key-alias', KS_ALIAS, '--key-pass', 'pass:' + KS_PASS,
+        '--v1-signing-enabled', 'true', '--v2-signing-enabled', 'true',
+        '--v3-signing-enabled', 'true',
+        '--min-sdk-version', '28', '--out', final, aligned])
+    sh([APKSIGNER, 'verify', '--min-sdk-version', '28', final])
+
+    size = os.path.getsize(final)
+    print('\nOK -> %s  (%.1f MB)' % (final, size / 1024.0 / 1024.0))
+
+
+def cmd_verify():
+    final = os.path.join(DIST, OUT_NAME)
+    if not os.path.exists(final):
+        raise SystemExit('产物不存在，先 build')
+
+    # ★ 关键：改动都在内层 assets/lspatch/origin.apk 里。
+    #   只校外层 dex 会全是 ✘ —— 这个坑第一版就踩了。
+    inner = read_zip_entry(final, INNER_ENTRY)
+    print('  内层 %.1f MB' % (len(inner) / 1024.0 / 1024.0))
+
+    found_probe = False
+    found_patch = False
+    so_ok = False
+    with zipfile.ZipFile(io.BytesIO(inner)) as z:
+        names = z.namelist()
+        for n in names:
+            if not re.match(r'classes\d*\.dex$', n):
+                continue
+            d = z.read(n)
+            if b'Lext/AudioProbe;' in d:
+                found_probe = True
+                print('  AudioProbe 类: 在 %s' % n)
+            if b'PlayerServiceV2' in d:
+                found_patch = True
+                # 确认注入标记真的在这条 dex 里
+                if b'AudioProbe' in d:
+                    print('  注入点 PlayerServiceV2: 在 %s（含 AudioProbe 调用）' % n)
+        so_ok = ('lib/arm64-v8a/libnplayer.media.core.so' in names
+                 and 'lib/arm64-v8a/libffmpeg.so' in names)
+
+    print('  AudioProbe 已打入     :', '✔' if found_probe else '✘')
+    print('  PlayerServiceV2 存在  :', '✔' if found_patch else '✘')
+    print('  native so 完整        :', '✔' if so_ok else '✘')
+
+    sh([APKSIGNER, 'verify', '--min-sdk-version', '28', final])
+    print('  签名校验              : ✔')
+
+    if not (found_probe and found_patch and so_ok):
+        raise SystemExit('校验未全通过')
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return
+    cmd = sys.argv[1]
+    if cmd == 'build':
+        cmd_build()
+    elif cmd == 'verify':
+        cmd_verify()
+    else:
+        print('未知命令:', cmd)
+        print(__doc__)
+
+
+if __name__ == '__main__':
+    main()
