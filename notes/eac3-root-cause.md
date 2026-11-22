@@ -368,3 +368,44 @@ Java  getTrackNative(i)                    (NewinMediaPlayer, native 方法)
 预期二选一：
 - **有声音** -> 解码链路本身通，只是启用条件错了 -> 查 StreamInfo+0x50 的写入方
 - **仍无声** -> 解码器真建不起来，enabled 只是表象 -> 查 FFmpegAudioDecoder::open
+
+---
+
+## ★★ 1.210 为什么没生效：改错了层
+
+实测 1.210（只改了内层 so）后：
+- `enabled:"false"` 依旧（JSON 原话已拿到）
+- logcat 里仍然只有 2 次 `c2.qti.hevc.decoder`，无任何音频解码器
+
+原因：**LSPatch 外层 APK 的 `lib/arm64-v8a/` 里也有一整套 so（19 个）**，
+系统实际解压并加载的是**外层那份**；内层 `assets/lspatch/origin.apk` 里的 so 只是备份。
+
+检查发现：
+```
+外层 lib/arm64-v8a/libnplayer.so  415800  @0x26610 = e8424139  ← 原版，没改
+内层 lib/arm64-v8a/libnplayer.so  415800  @0x26610 = 28008052  ← 改了但没用
+```
+
+1.211 起改成**内外层同时替换**，并在 verify 里加一道外层 so 检查。
+
+### 顺带确认的好消息：反射修好了
+
+1.209 的 `findMethodDeep` + `mMediaPlayer` 字段取对象生效，拿到了 native 原始 JSON：
+
+```
+impl=com.newin.nplayer.media.NewinMediaPlayer
+trackCountNative=41
+[0] {type: "Video", width: "3840", height: "1604", name: "hevc", subtype: 0,...
+     enabled:"true"}
+[1] {type: "Audio", sampleRate: "48000", channel: "6", name: "eac3", subtype: 8192,
+     language:"eng",description:"",enabled:"false"}
+[2] {type: "Subtitle", name: "subrip", subtype: 0,...
+```
+
+注意 `subtype: 8192`。EAC3 在 FFmpeg 里的 codec_id 是 0x15028，
+而 8192 = 0x2000，这是 **StreamInfo.subtype 字段**（不是 codec_id）。
+把它和 subtype 8192 对照 FFmpeg 的 AVCodecID：
+AV_CODEC_ID_EAC3 = 0x15028 = 86056，不是 8192。
+→ 8192 应该是 nPlayer 自己的 subtype 枚举，不是 codec_id。
+
+`downmix=OK` 也确认了：`setAudioOutputStereoDownmix(true)` 调用成功了，但对 enabled 无效。

@@ -67,8 +67,11 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.210.apk"
-MOD_VER = "1.210-lab"
+OUT_NAME = "nplayer-lab-1.211.apk"
+MOD_VER = "1.211-lab"
+
+# 要打的 so（内外层路径相同）
+SO_TARGET = 'lib/arm64-v8a/libnplayer.so'
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -440,12 +443,18 @@ def cmd_build():
     # ★ 1.210：EAC3 enabled 补丁（实验性，打 libnplayer.so 的 4 字节指令）
     #   目的：验证「enabled=false 是不是唯一障碍」。
     #   详见 tools/patch_so_eac3.py 顶部的推理。
+    #
+    #   ⚠ 关键坑（1.210 踩过）：LSPatch 外层 APK 的 lib/arm64-v8a/ 里也有一整套 so，
+    #   而且系统实际加载的是**外层**那份（外层的 so 会被解压进 app 私有 lib 目录）。
+    #   内层 assets/lspatch/origin.apk 里的 so 只是备份。
+    #   1.210 只改了内层 -> 跑起来仍是旧行为，白测一轮。
+    #   所以两份都要改。
     so_patched = None
     if '--no-so' not in sys.argv:
         import patch_so_eac3 as P
         with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
             so_raw = z.read(P.TARGET)
-        print('  [so] 原始 %d bytes' % len(so_raw))
+        print('  [so] 内层原始 %d bytes' % len(so_raw))
         so_patched = P.apply(so_raw)
         P.verify(so_patched)
     else:
@@ -485,6 +494,10 @@ def cmd_build():
             data = zin.read(item.filename)
             if item.filename == INNER_ENTRY:
                 data = open(new_inner, 'rb').read()
+            elif so_patched is not None and item.filename == SO_TARGET:
+                # ★ 外层这份才是系统实际加载的。1.210 漏了这里，白测一轮。
+                data = so_patched
+                print('  [so] 外层 %s 已替换' % item.filename)
             zout.writestr(item, data)
 
     print('[7/7] 对齐 + 签名')
@@ -504,7 +517,8 @@ def cmd_build():
     print('\nOK -> %s  (%.1f MB)' % (final, size / 1024.0 / 1024.0))
 
 
-def cmd_verify():
+def cmd_verify(skip_so=False):
+    so_patched_expected = not skip_so
     final = os.path.join(DIST, OUT_NAME)
     if not os.path.exists(final):
         raise SystemExit('产物不存在，先 build')
@@ -538,6 +552,15 @@ def cmd_verify():
     print('  PlayerServiceV2 存在  :', '✔' if found_patch else '✘')
     print('  native so 完整        :', '✔' if so_ok else '✘')
 
+    # so 补丁必须同时在内外层（外层才是系统实际加载的）
+    so_ok_outer = False
+    with zipfile.ZipFile(final) as zf:
+        if SO_TARGET in zf.namelist():
+            import patch_so_eac3 as P
+            so_ok_outer = P.verify(zf.read(SO_TARGET))
+    if so_patched_expected:
+        print('  外层 so 补丁          :', '✔' if so_ok_outer else '✘')
+
     sh([APKSIGNER, 'verify', '--min-sdk-version', '28', final])
     print('  签名校验              : ✔')
 
@@ -553,7 +576,7 @@ def main():
     if cmd == 'build':
         cmd_build()
     elif cmd == 'verify':
-        cmd_verify()
+        cmd_verify(skip_so=('--no-so' in sys.argv))
     else:
         print('未知命令:', cmd)
         print(__doc__)
