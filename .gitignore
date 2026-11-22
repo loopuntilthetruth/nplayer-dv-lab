@@ -1,0 +1,21 @@
+# 构建产物
+build/
+out/
+dist/
+*.apk
+*.idsig
+*.dex
+*.class
+
+# 工具链（大体积，绝不入库 —— 1.118 的 NDK 事故就是这里翻的）
+android-ndk-*/
+ffmpeg-build/
+ffmpeg-src/
+apk/inner*/
+decompiled*/
+
+# 临时
+*.log
+__pycache__/
+*.pyc
+.tmp/
