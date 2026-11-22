@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.213.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
-MOD_VER = "1.213-lab"
+OUT_NAME = "nplayer-lab-1.223.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
+MOD_VER = "1.223-lab"
 
 # 要打的 so（内外层路径相同）
 SO_TARGET = 'lib/arm64-v8a/libffmpeg.so'
@@ -88,6 +88,43 @@ RELEASE = '--release' in sys.argv
 # 参数：p0 = PlayerServiceV2(this)，p1 = MediaPlayer
 PROBE_CLASS = 'com/newin/nplayer/PlayerServiceV2.smali'
 PROBE_METHOD = '.method private l0(Lcom/newin/nplayer/media/MediaPlayer;)V'
+
+# ---- Dolby Vision MIME 改写开关的注入点 ----
+# 放在 PlayerServiceV2.<init> 末尾：服务启动时执行一次，
+# 早于任何播放，保证 hook 在 createDecoderByType 之前装好。
+# 开关本身读 /sdcard/Download/nplab-dv-on（见 NpDvHook）。
+# 播放界面长按音量上键切换 DV 开关
+DV_KEY_FILE = 'com/newin/nplayer/activities/PlayerActivityV2.smali'
+DV_KEY_METHOD = '.method public onKeyUp(ILandroid/view/KeyEvent;)Z'
+
+# 播放界面 onCreate 也载入 hook（PlayerServiceV2 不一定被创建）
+DV_ONCREATE_METHOD = '.method protected onCreate(Landroid/os/Bundle;)V'
+
+# 真正的播放界面是 NPlayerActivity（继承 PlayerActivityV2），也注入
+DV_NPLAYER_FILE = 'com/newin/nplayer/activities/NPlayerActivity.smali'
+DV_NPLAYER_METHOD = '.method public onCreate(Landroid/os/Bundle;)V'
+DV_NPLAYER_PATCH = '''
+    # [PATCH-DVLOAD2] 播放界面入口也载入 DV hook
+    invoke-static {}, Lcom/nplayerlab/dv/NpDvHook;->syncFromFlag()V
+'''
+DV_ONCREATE_PATCH = '''
+    # [PATCH-DVLOAD] 播放界面一进来就载入 DV hook，不等 PlayerServiceV2
+    invoke-static {}, Lcom/nplayerlab/dv/NpDvHook;->syncFromFlag()V
+'''
+DV_KEY_PATCH = '''
+    # [PATCH-DVKEY] 长按音量上键 1.5s 切换杜比视界强制
+    invoke-static {p0, p1, p2}, Lcom/nplayerlab/dv/DvToggle;->onKeyUp(Landroid/app/Activity;ILandroid/view/KeyEvent;)Z
+    move-result v0
+    if-eqz v0, :nplab_dv_skip
+    const/4 v0, 0x1
+    return v0
+    :nplab_dv_skip
+'''
+DV_INIT_METHOD = '.method public constructor <init>()V'
+DV_INIT_PATCH = '''
+    # [PATCH-DVHOOK] 载入 DV MIME 改写 hook 并按标志文件同步开关
+    invoke-static {}, Lcom/nplayerlab/dv/NpDvHook;->syncFromFlag()V
+'''
 PROBE_PATCH = '''
     # [PATCH-AUDIOPROBE] 打印音轨与解码器状态（只读，不影响播放）
     invoke-static {p1}, Lext/AudioProbe;->onAudio(Ljava/lang/Object;)V
@@ -136,25 +173,100 @@ def find_newin_dex(inner_apk_bytes):
     raise SystemExit('内层没找到含 PlayerServiceV2 的 dex')
 
 
+
+def build_dv_so():
+    """编译 DV MIME 改写 hook：libnplabdv.so"""
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       '..', 'module-src', 'dv', 'nplabdv.c')
+    src = os.path.normpath(src)
+    if not os.path.exists(src):
+        raise SystemExit('缺源文件: %s' % src)
+    ndk = os.path.join(r'D:/Documents/vibe_coding/nplayer/ffmpeg-build',
+                       'android-ndk-r27c', 'toolchains', 'llvm', 'prebuilt',
+                       'windows-x86_64', 'bin', 'aarch64-linux-android28-clang.cmd')
+    out = os.path.join(WORK, 'libnplabdv.so')
+    sh([ndk, '-O2', '-fPIC', '-shared', '-o', out, src, '-llog'])
+    print('  [dv] libnplabdv.so %d bytes' % os.path.getsize(out))
+    return out
+
+
+
+def check_inject_targets():
+    """校验：smali 注入调用的每个方法，在 Java 源码里都真实存在。
+
+    踩过的坑（1.213 -> 1.216）：做 release 清理时删掉了 RotExt.onG0，
+    但诊断版仍注入 `invoke-static {p1,p2,p3}, Lext/RotExt;->onG0(IIZ)V`，
+    运行到 VideoViewV2.setScalingMode 时抛 NoSuchMethodError 直接闪退。
+    这类问题 dex 层面只是字符串引用，编译期查不出，只能运行才炸。
+    所以这里做一次静态对账。
+    """
+    import re as _re
+    # 必须与 build_lab.py 里各处的 smali 注入字符串保持一致。
+    # 新增注入时同步加进来，否则这项校验形同虚设。
+    pairs = [
+        ('RotExt',     'onG0'),
+        ('AudioProbe', 'onAudio'),
+        ('AudioProbe', 'onSelectTrack'),
+        ('NpDvHook',   'syncFromFlag'),
+        ('DvToggle',   'onKeyUp'),
+    ]
+    java_files = {}
+    for root, _, files in os.walk(EXT_SRC):
+        for f in files:
+            if f.endswith('.java'):
+                java_files[f[:-5]] = os.path.join(root, f)
+    problems = []
+    for cls, meth in pairs:
+        path = java_files.get(cls)
+        if not path:
+            problems.append(cls + '（类文件不存在）')
+            continue
+        src = open(path, encoding='utf-8').read()
+        pat = _re.compile(r'[^\w]' + _re.escape(meth) + r'[ 	]*\(')
+        if not pat.search(src):
+            problems.append(cls + '.' + meth)
+    if problems:
+        raise SystemExit(
+            '以下方法被 smali 注入调用，但 Java 源码里不存在（会 NoSuchMethodError）: '
+            + ', '.join(problems))
+    print('  注入目标校验           : OK')
+
+
+
 def build_ext_dex():
     cls = os.path.join(WORK, 'ext-classes')
     dexdir = os.path.join(WORK, 'ext-dex')
-    os.makedirs(os.path.join(cls, 'ext'), exist_ok=True)
+    if os.path.isdir(cls):
+        shutil.rmtree(cls, ignore_errors=True)
+    os.makedirs(cls, exist_ok=True)
     os.makedirs(dexdir, exist_ok=True)
-    # 清残留，避免 d8 打进上一轮的类
-    for f in os.listdir(os.path.join(cls, 'ext')):
-        if f.endswith('.class'):
-            os.remove(os.path.join(cls, 'ext', f))
-    srcs = [os.path.join(EXT_SRC, f) for f in ('AudioProbe.java', 'RotExt.java')]
-    if RELEASE:
-        # release 不编 AudioProbe（诊断类），只留 RotExt
-        srcs = [os.path.join(EXT_SRC, 'RotExt.java')]
+
+    # 源文件（可分布在多个包）
+    #   ext.RotExt       —— 旋转/比例修复（功能，两种模式都要）
+    #   ext.AudioProbe   —— 音轨诊断（仅诊断版）
+    #   com.nplayerlab.dv.NpDvHook —— DV 开关（功能，两种模式都要）
+    srcs = [os.path.join(EXT_SRC, 'RotExt.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'NpDvHook.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvToggle.java')]
+    if not RELEASE:
+        srcs.append(os.path.join(EXT_SRC, 'AudioProbe.java'))
+    for s_ in srcs:
+        if not os.path.exists(s_):
+            raise SystemExit('缺源文件: %s' % s_)
+
     sh([os.path.join(JAVA_HOME, 'bin', 'javac.exe'), '-encoding', 'UTF-8',
         '-source', '8', '-target', '8', '-bootclasspath', ANDROID_JAR,
         '-d', cls] + srcs)
-    classes = [os.path.join(cls, 'ext', f) for f in os.listdir(os.path.join(cls, 'ext'))
-               if f.endswith('.class')]
+
+    # 递归收集所有 .class（多包）
+    classes = []
+    for root, _, files in os.walk(cls):
+        for f in files:
+            if f.endswith('.class'):
+                classes.append(os.path.join(root, f))
     print('  ext classes:', len(classes))
+    if not classes:
+        raise SystemExit('javac 没产出任何 .class')
     sh([D8, '--min-api', '28', '--lib', ANDROID_JAR, '--output', dexdir] + classes)
     return open(os.path.join(dexdir, 'classes.dex'), 'rb').read()
 
@@ -343,6 +455,85 @@ def patch_g0_force(smali_dir):
     return True
 
 
+
+def patch_dv_hook(smali_dir):
+    """把 DV hook 的初始化调用注入 PlayerServiceV2.<init>。
+
+    这是功能（不是诊断），release 也注入。钩子本身默认关闭，
+    只有 /sdcard/Download/nplab-dv-on 存在时才改写 MIME。
+    """
+    p = os.path.join(smali_dir, PROBE_CLASS)
+    if not os.path.exists(p):
+        print('  [dv] 找不到 %s，跳过' % PROBE_CLASS)
+        return False
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-DVHOOK' in src:
+        print('  [dv] 已是补丁态，跳过')
+        return True
+    i = src.find(DV_INIT_METHOD)
+    if i < 0:
+        print('  [dv] 未找到 %s，跳过' % DV_INIT_METHOD)
+        return False
+    j = src.find('\n', src.find('.registers', i))
+    if j < 0:
+        print('  [dv] .registers 行没找到，跳过')
+        return False
+    new = src[:j + 1] + DV_INIT_PATCH + src[j + 1:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new)
+    print('  [dv] 已注入 syncFromFlag')
+    return True
+
+
+
+def patch_dv_key(smali_dir):
+    """在 PlayerActivityV2.onKeyUp 开头插入长按音量上键的逻辑。"""
+    p = os.path.join(smali_dir, DV_KEY_FILE)
+    if not os.path.exists(p):
+        print('  [dv] 找不到 %s，跳过按键注入' % DV_KEY_FILE)
+        return False
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-DVKEY' in src:
+        print('  [dv] 按键注入已存在，跳过')
+        return True
+    i = src.find(DV_KEY_METHOD)
+    if i < 0:
+        print('  [dv] 未找到 %s，跳过按键注入' % DV_KEY_METHOD)
+        return False
+    j = src.find('\n', src.find('.registers', i))
+    if j < 0:
+        print('  [dv] .registers 行没找到，跳过按键注入')
+        return False
+    # 该方法 .registers 7，用到 v0 没问题
+    new = src[:j + 1] + DV_KEY_PATCH + src[j + 1:]
+    open(p, 'w', encoding='utf-8', newline='\n').write(new)
+    print('  [dv] 已注入长按音量上切换')
+
+    # onCreate 也注入一次载入（同一文件，重新读）
+    src2 = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-DVLOAD' not in src2:
+        k = src2.find(DV_ONCREATE_METHOD)
+        if k >= 0:
+            m = src2.find(chr(10), src2.find('.registers', k))
+            if m >= 0:
+                src2 = src2[:m + 1] + DV_ONCREATE_PATCH + src2[m + 1:]
+                open(p, 'w', encoding='utf-8', newline=chr(10)).write(src2)
+                print('  [dv] 已注入 onCreate 载入')
+
+    # NPlayerActivity.onCreate 也注入（真正的播放界面）
+    p2 = os.path.join(smali_dir, DV_NPLAYER_FILE)
+    if os.path.exists(p2):
+        s3 = open(p2, 'r', encoding='utf-8').read()
+        if 'PATCH-DVLOAD2' not in s3:
+            k2 = s3.find(DV_NPLAYER_METHOD)
+            if k2 >= 0:
+                m2 = s3.find(chr(10), s3.find('.registers', k2))
+                if m2 >= 0:
+                    s3 = s3[:m2 + 1] + DV_NPLAYER_PATCH + s3[m2 + 1:]
+                    open(p2, 'w', encoding='utf-8', newline=chr(10)).write(s3)
+                    print('  [dv] 已注入 NPlayerActivity 载入')
+    return True
+
+
 def patch_probe(smali_dir):
     p = os.path.join(smali_dir, PROBE_CLASS)
     if not os.path.exists(p):
@@ -384,8 +575,23 @@ def cmd_build():
     # baksmali/smali 往返虽然语义等价，但会改动字节（字符串池顺序、指令编码），
     # release 应保持原样。
     if RELEASE:
-        print('[3/7] release 模式：不做 baksmali/smali 往返，classes.dex 原样保留')
-        new_dex = dex
+        # release 不注入 AudioProbe，但**要**注入 DV hook（那是功能）
+        print('[3/7] release 模式：只注入 DV hook，不注入 AudioProbe')
+        smali_dir = os.path.join(WORK, 'smali')
+        if os.path.isdir(smali_dir):
+            shutil.rmtree(smali_dir, ignore_errors=True)
+        os.makedirs(smali_dir, exist_ok=True)
+        tmpdex = os.path.join(WORK, 'tmp.dex')
+        open(tmpdex, 'wb').write(dex)
+        sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
+        patch_dv_hook(smali_dir)
+        patch_dv_key(smali_dir)
+        outdex = os.path.join(WORK, 'patched.dex')
+        if os.path.exists(outdex):
+            os.remove(outdex)
+        sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', smali_dir, '-o', outdex])
+        new_dex = open(outdex, 'rb').read()
+        print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(new_dex)))
     else:
         print('[3/7] 反汇编')
         smali_dir = os.path.join(WORK, 'smali')
@@ -397,8 +603,10 @@ def cmd_build():
         open(tmpdex, 'wb').write(dex)
         sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
 
-        print('[4/7] 注入 AudioProbe')
+        print('[4/7] 注入 AudioProbe + DV hook')
         patch_probe(smali_dir)
+        patch_dv_hook(smali_dir)
+        patch_dv_key(smali_dir)
 
         print('[5/7] 重打 dex + 编译 ext dex')
         outdex = os.path.join(WORK, 'patched.dex')
@@ -455,6 +663,7 @@ def cmd_build():
     stripped_dex = strip_and_rebuild_dex(inner_bytes, rot_dex, ('ext/RotExt',))
 
     ext_dex = build_ext_dex()
+    check_inject_targets()
     print('  ext dex:', len(ext_dex), 'bytes')
 
     # ★ 1.210：EAC3 enabled 补丁（实验性，打 libnplayer.so 的 4 字节指令）
@@ -474,6 +683,9 @@ def cmd_build():
     #
     # 重编过程见 tools/rebuild_ffmpeg.py：修了 faandct/faanidct 的 B0 宏污染
     # （正是 1.118 编译失败的真因），补了 4 个缺失的 .o，重新链接。
+    # DV MIME 改写 hook so（默认关闭，靠 /sdcard/Download/nplab-dv-on 开启）
+    dv_so_path = build_dv_so()
+
     ffmpeg_rebuild = os.path.join(
         r'D:/Documents/vibe_coding/nplayer/ffmpeg-build', 'rebuild', 'libffmpeg.so')
     so_patched = None
@@ -514,6 +726,10 @@ def cmd_build():
             # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
             zout.writestr(item, data)
         zout.writestr(ext_name, ext_dex)
+        # DV hook so（内外层都要）
+        zi_dv = zipfile.ZipInfo('lib/arm64-v8a/libnplabdv.so')
+        zi_dv.compress_type = zipfile.ZIP_DEFLATED
+        zout.writestr(zi_dv, open(dv_so_path, 'rb').read())
 
     unsigned = os.path.join(WORK, 'unsigned.apk')
     with zipfile.ZipFile(BASE_APK) as zin, \
@@ -527,6 +743,11 @@ def cmd_build():
                 data = so_patched
                 print('  [so] 外层 %s 已替换' % item.filename)
             zout.writestr(item, data)
+        # DV hook so 追加到外层 lib 目录
+        zi_dv = zipfile.ZipInfo('lib/arm64-v8a/libnplabdv.so')
+        zi_dv.compress_type = zipfile.ZIP_DEFLATED
+        zout.writestr(zi_dv, open(dv_so_path, 'rb').read())
+        print('  [dv] 外层 libnplabdv.so 已加入')
 
     print('[7/7] 对齐 + 签名')
     aligned = os.path.join(WORK, 'aligned.apk')

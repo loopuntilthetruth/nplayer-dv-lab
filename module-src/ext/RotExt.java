@@ -84,6 +84,34 @@ public final class RotExt {
         }
     }
 
+    private static volatile String sLastG0Sig;
+
+    /**
+     * VideoViewV2.g0(int w, int h, boolean skip) 入口旁路记录（1.205）。
+     *
+     * <p>只观察不改变：g0 里 skip=true 会直接 return，画面沿用上次尺寸。
+     * 转屏时若上层传 skip=true，会出现「竖屏算的尺寸被拉伸铺满横屏」。
+     * 实际强制 false 的动作在 smali 里做（const/4 p3, 0x0）。
+     *
+     * <p>⚠ 1.213 的 release 清理中曾误删本方法，而诊断版仍注入
+     * `invoke-static {p1,p2,p3}, Lext/RotExt;->onG0(IIZ)V`，
+     * 导致 NoSuchMethodError 崩溃（VideoViewV2.setScalingMode）。
+     * **不要删**：smali 注入依赖它存在。
+     */
+    public static void onG0(int w, int h, boolean skip) {
+        try {
+            String sig = w + "x" + h + "@skip=" + skip;
+            synchronized (RotExt.class) {
+                if (sig.equals(sLastG0Sig)) {
+                    return;
+                }
+                sLastG0Sig = sig;
+            }
+            log("g0-in w=" + w + " h=" + h + " skip=" + skip);
+        } catch (Throwable ignored) {
+        }
+    }
+
     // ------------------------------------------------- b0 (onVideoSizeChanged)
 
     /** 元数据旋转角。 */
