@@ -409,3 +409,81 @@ AV_CODEC_ID_EAC3 = 0x15028 = 86056，不是 8192。
 → 8192 应该是 nPlayer 自己的 subtype 枚举，不是 codec_id。
 
 `downmix=OK` 也确认了：`setAudioOutputStereoDownmix(true)` 调用成功了，但对 enabled 无效。
+
+---
+
+# ★★★★★ 结论定案（2026-11-22 19:25，真机 root 实证）
+
+## 一句话
+
+**实际打包用的 `libffmpeg.so` 里真的没有 eac3/truehd/mlp 解码器**，
+configure 串明确写着 `--disable-decoder=eac3 --disable-decoder=truehd --disable-decoder=mlp`。
+稳定版文档的结论是对的；**我之前推翻它是错的**——因为我分析错了库。
+
+## 铁证（在 RMX3800 上 dlopen 真库跑出来的）
+
+```
+=== libffmpeg 解码器自检 ===
+  AAC    0x15002  -> name=aac            id=0x15002
+  AC3    0x15003  -> name=ac3            id=0x15003
+  DTS    0x15004  -> name=dca            id=0x15004
+  EAC3   0x15028  -> NULL   <<< 查不到
+  TRUEHD 0x1502f  -> NULL（返回的是错的 binkaudio_rdft）
+  FLAC   0x1500c  -> name=flac
+  HEVC   0xad     -> name=hevc
+
+--- avcodec_find_decoder_by_name ---
+  "eac3"   -> NULL
+  "ac3"    -> FOUND
+  "truehd" -> NULL
+  "mlp"    -> NULL
+
+--- dlsym 符号 ---
+ff_eac3_decoder    NULL
+ff_ac3_decoder     FOUND
+ff_truehd_decoder  NULL
+ff_mlp_decoder     NULL
+```
+
+## 我错在哪（重要教训）
+
+| 库 | 大小 | md5 | eac3 | disable-decoder |
+|---|---|---|---|---|
+| `nplayer/apk/inner/lib/libffmpeg.so`（官方原版） | 13,441,504 | ac824a86 | **有** | **0 个** |
+| `nplayer/dist/nplayer-1.117.apk` 里（实际打包用的） | 13,927,200 | cb45c9f0 | **无** | **3 个** |
+
+**前者只是参考样本，后者才是真正打进 APK 的。**
+我前面所有"零个 disable"、"符号在 codec_list 里"的论断，全部来自前者，与事实无关。
+
+真实的 configure 串（从 dist 那份提取）：
+```
+... --enable-static --disable-shared --cross-prefix=/usr/local/ndk-standalone/android-21/arm64/bin/aarch64-linux-android- --enable-libdav1d --disable-decoder=eac3 --disable-decoder=truehd --disable-decoder=mlp --pkg-config=pkg-config
+```
+
+## 连带修正：几个之前的"发现"都不成立
+
+- ❌「eac3 已注册进 codec_list」→ 那是官方原版库，dist 里根本没有
+- ❌「codec_id 0x15028 与枚举一致所以能找到」→ 找不到，因为解码器没编进去
+- ❌「Demuxer 完全认得 eac3」→ 这部分是对的（探针证实了 name=eac3/6ch/48kHz），但认得 ≠ 能解
+- ❌「1.118 换库失败是因为丢了 BZip2 符号」→ 当时没验证运行时，纯推测。真实原因待查
+- ✅「enabled=false 是 GetTrackNative 读 StreamInfo+0x50」→ 反汇编结论仍成立
+  但那只是**上报**状态，不是拦截原因。1.210/1.211 的 mov w8,#1 补丁方向无效
+
+## 真正要做的事
+
+**重编 libffmpeg.so，去掉 `--disable-decoder=eac3/truehd/mlp`。**
+这可能本来就是 1.118 做过的事——但当时没验证成功与否，
+以及是否因为别的原因（如 16KB 页对齐、符号丢失）导致加载后行为异常。
+现在有 root，可以在真机上逐一验证每一步，不会再靠猜。
+
+## 工具
+
+- `tools/codec_check.c` — 设备上 dlopen libffmpeg 并甩出解码器清单
+- `tools/symcheck.c` — 设备上 dlsym 查 ff_*_decoder 符号
+- 运行方式：
+  ```
+  adb push codec_check /data/local/tmp/
+  adb shell su -c 'LD_LIBRARY_PATH=<libdir> /data/local/tmp/codec_check <libdir>/libffmpeg.so'
+  ```
+- ⚠ Git Bash 必须 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'`，
+  否则 adb push 的 `/data/local/tmp/...` 会被当成 Windows 路径
