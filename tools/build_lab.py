@@ -67,11 +67,11 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.211.apk"
-MOD_VER = "1.211-lab"
+OUT_NAME = "nplayer-lab-1.213.apk"
+MOD_VER = "1.213-lab"
 
 # 要打的 so（内外层路径相同）
-SO_TARGET = 'lib/arm64-v8a/libnplayer.so'
+SO_TARGET = 'lib/arm64-v8a/libffmpeg.so'
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -449,16 +449,27 @@ def cmd_build():
     #   内层 assets/lspatch/origin.apk 里的 so 只是备份。
     #   1.210 只改了内层 -> 跑起来仍是旧行为，白测一轮。
     #   所以两份都要改。
+    # ★ 1.212：换成重编的 libffmpeg.so（去掉 --disable-decoder=eac3/truehd/mlp）
+    #
+    # 1.210/1.211 打 StreamInfo+0x50 的 enabled 补丁是错的方向 —— 那只影响上报，
+    # 不拦解码。真因是库里根本没有 eac3 解码器（真机 dlopen 实证：
+    # avcodec_find_decoder(0x15028) 返回 NULL）。
+    #
+    # 重编过程见 tools/rebuild_ffmpeg.py：修了 faandct/faanidct 的 B0 宏污染
+    # （正是 1.118 编译失败的真因），补了 4 个缺失的 .o，重新链接。
+    ffmpeg_rebuild = os.path.join(
+        r'D:/Documents/vibe_coding/nplayer/ffmpeg-build', 'rebuild', 'libffmpeg.so')
     so_patched = None
-    if '--no-so' not in sys.argv:
-        import patch_so_eac3 as P
-        with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
-            so_raw = z.read(P.TARGET)
-        print('  [so] 内层原始 %d bytes' % len(so_raw))
-        so_patched = P.apply(so_raw)
-        P.verify(so_patched)
+    if '--orig-ffmpeg' in sys.argv:
+        print('  [ffmpeg] --orig-ffmpeg：用原厂库')
     else:
-        print('  [so] --no-so：跳过 enabled 补丁')
+        if not os.path.exists(ffmpeg_rebuild):
+            raise SystemExit(
+                '重编库不存在: %s（先跑 python tools/rebuild_ffmpeg.py build）'
+                % ffmpeg_rebuild)
+        so_patched = open(ffmpeg_rebuild, 'rb').read()
+        print('  [ffmpeg] 换入重编库 %.1f MB（含 eac3/truehd/mlp）'
+              % (len(so_patched) / 1024 / 1024))
 
     print('[6/7] 重建内层 + 外包装回')
     with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
@@ -480,7 +491,7 @@ def cmd_build():
                 data = stripped_dex
             elif g0_dex and item.filename == g0_dex:
                 data = g0_new_dex
-            elif so_patched is not None and item.filename == 'lib/arm64-v8a/libnplayer.so':
+            elif so_patched is not None and item.filename == SO_TARGET:
                 data = so_patched
             # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
             # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
@@ -552,14 +563,26 @@ def cmd_verify(skip_so=False):
     print('  PlayerServiceV2 存在  :', '✔' if found_patch else '✘')
     print('  native so 完整        :', '✔' if so_ok else '✘')
 
-    # so 补丁必须同时在内外层（外层才是系统实际加载的）
-    so_ok_outer = False
-    with zipfile.ZipFile(final) as zf:
-        if SO_TARGET in zf.namelist():
-            import patch_so_eac3 as P
-            so_ok_outer = P.verify(zf.read(SO_TARGET))
+    # 内外层的 libffmpeg.so 都必须是重编版（外层才是系统实际加载的）
     if so_patched_expected:
-        print('  外层 so 补丁          :', '✔' if so_ok_outer else '✘')
+        import subprocess
+        ndk = (r'D:/Documents/vibe_coding/nplayer/ffmpeg-build/android-ndk-r27c'
+               r'/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe')
+        zf = zipfile.ZipFile(final)
+        zi2 = zipfile.ZipFile(io.BytesIO(zf.read(INNER_ENTRY)))
+        for tag, zz in (('外层', zf), ('内层', zi2)):
+            ok = False
+            if SO_TARGET in zz.namelist():
+                import tempfile
+                with tempfile.NamedTemporaryFile(suffix='.so', delete=False) as t:
+                    t.write(zz.read(SO_TARGET))
+                    tp = t.name
+                r = subprocess.run([ndk, '--dyn-syms', tp], capture_output=True)
+                txt = r.stdout.decode('utf8', 'replace')
+                ok = any('ff_eac3_decoder' in l and 'UND' not in l
+                         for l in txt.splitlines())
+                os.unlink(tp)
+            print('  %s libffmpeg 含 eac3  : %s' % (tag, '✔' if ok else '✘'))
 
     sh([APKSIGNER, 'verify', '--min-sdk-version', '28', final])
     print('  签名校验              : ✔')

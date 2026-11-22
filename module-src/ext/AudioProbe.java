@@ -40,14 +40,6 @@ public final class AudioProbe {
     /** smali 注入点（PlayerServiceV2.l0）。参数是 nPlayer 的 MediaPlayer。 */
     public static void onAudio(Object mp) {
         try {
-            // ★ 1.208 实验：先把音频输出强制成立体声 downmix，再看 eac3 是否变 enabled。
-            //
-            // 依据：实测该片 eac3 是 6 声道（channel=6），enabled=false，
-            // 且 logcat 里从头到尾没有任何音频解码器被创建 —— 说明不是解码失败，
-            // 而是根本没进入解码。一个常见原因是多声道在非 SPDIF 输出下被主动跳过。
-            // setAudioOutputStereoDownmix 是现成的静态 native 接口，改一次即可。
-            ensureStereoDownmix();
-
             StringBuilder sb = new StringBuilder(2048);
             sb.append("\n===== audio probe =====");
 
@@ -60,7 +52,6 @@ public final class AudioProbe {
             Class<?> c = mp.getClass();
 
             sb.append("\n  class=").append(c.getName());
-            sb.append("\n  downmix=").append(sDownmixResult);
 
             // decoderType：1=内置解码器；2/3=UPnP 投屏
             try {
@@ -205,32 +196,6 @@ public final class AudioProbe {
             } catch (Throwable ignored) { }
             emit(sb);
         } catch (Throwable ignored) {
-        }
-    }
-
-    /**
-     * 1.208 实验：把音频输出设为立体声 downmix（只设一次）。
-     *
-     * 目的：验证「多声道在非直通输出下被跳过」这个假设。
-     * 若设完 eac3 变 enabled=true，说明就是它；若没变，说明是解码器问题。
-     * 两类结论的后续动作完全不同，所以这一步很值。
-     */
-    private static volatile boolean sDownmixTried = false;
-
-    private static volatile String sDownmixResult = "(未尝试)";
-
-    private static void ensureStereoDownmix() {
-        if (sDownmixTried) return;
-        sDownmixTried = true;
-        try {
-            Class<?> c = Class.forName("com.newin.nplayer.media.MediaPlayer");
-            Method m = c.getMethod("setAudioOutputStereoDownmix", boolean.class);
-            m.invoke(null, Boolean.TRUE);
-            sDownmixResult = "OK";
-            Log.i(TAG, "setAudioOutputStereoDownmix(true) 已调用");
-        } catch (Throwable t) {
-            sDownmixResult = "失败: " + t;
-            Log.w(TAG, "setAudioOutputStereoDownmix 失败: " + t);
         }
     }
 

@@ -487,3 +487,67 @@ ff_mlp_decoder     NULL
   ```
 - ⚠ Git Bash 必须 `export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'`，
   否则 adb push 的 `/data/local/tmp/...` 会被当成 Windows 路径
+
+---
+
+# ✅ 已解决（2026-11-22 19:39 真机验证）
+
+## 结果
+
+RMX3800（realme GT7 Pro，root）上播 Insidious 2026 EAC3 6ch：
+
+- **有声音了**
+- 探针 `[1] name=eac3 enabled=true`（原来是 false）
+- native 原始 JSON `enabled:"true"`
+- **没有**开 SPDIF 直通，也**没有**开 downmix（1.213 已移除强制 downmix）
+
+## 最终根因（一句话）
+
+`dist/nplayer-1.117.apk` 里的 `libffmpeg.so` 编译时带了
+`--disable-decoder=eac3 --disable-decoder=truehd --disable-decoder=mlp`，
+库里根本不存在这三个解码器。`avcodec_find_decoder(0x15028)` 返回 NULL →
+nPlayer 无法启用音轨 → `enabled=false` → `K0()` 判定不支持 → 弹窗 + 静音。
+
+## 修复方式
+
+重编 `libffmpeg.so` 并替换（内外层都换，外层才是实际加载的）。
+
+重编过程踩到两个坑，都是 1.118 当年失败的真因：
+
+1. **B0 宏污染**：`faandct.c` / `faanidct.c` 各自 `#define B0 1.0...` 没有 `#undef`，
+   4.3 的 unity build 把多个 .c 拼一起编时宏泄漏，
+   污染 `hevc_mvs.c` 的 `TAB_MVF_PU(B0)` → `y ## B0` 展开成 `y0x00000000`，
+   报 `use of undeclared identifier 'y0x00000000'`。
+   → 在这两个文件**末尾**补 `#undef B0`（必须在末尾，unity build 才生效）。
+2. **faanidct.c 缺 `emms_c`**：单独编译时 `libavutil/internal.h` 没被包含。
+   → 补 `#include "libavutil/internal.h"`。
+
+修好后 `hevc_mvs.o` / `opus_pvq.o` / `faandct.o` / `faanidct.o` 四个都能编出来，
+链接不再有 UND 符号，dlopen 通过。
+
+链接参数关键点：
+```
+clang -shared --whole-archive <all .o> --no-whole-archive -Wl,-Bsymbolic -lm -lz
+```
+**`-Bsymbolic` 必须加**，否则汇编目标文件（aarch64/fft_neon.o）对
+`ff_cos_32` 等的绝对重定位会报
+`R_AARCH64_ADR_PREL_PG_HI21 cannot be used against symbol ... recompile with -fPIC`。
+
+## 副产品发现
+
+- nPlayer 用的是**自带 FFmpeg 软解**，不走 Android MediaCodec。
+  所以 logcat 里**永远不会有音频解码器的 `CCodec: Created component`**。
+  我之前把「没有这项日志」当成「没有解码」是错的。
+- 原厂 FFmpeg 的 codec_id 枚举与标准不符：
+  `truehd` = 0x1502c、`mlp` = 0x1501d（标准分别是 0x1502f / 0x15006）。
+  按标准枚举推算会全错。
+- `StreamInfo+0x50` 确实是 `enabled` 的读取来源（反汇编没错），
+  但它只是**上报**状态，不是拦截原因。1.210/1.211 往那里塞 `mov w8,#1`
+  方向无效——只是让弹窗消失，不会真的让解码器出现。
+
+## 工具沉淀
+
+- `tools/rebuild_ffmpeg.py` — 不用 make 重编 libffmpeg（修宏 + 编缺失 .o + 重链接）
+- `tools/codec_check.c` — 设备上 dlopen 并列出解码器：`avcodec_find_decoder(id)`
+- `tools/symcheck.c` — 设备上 dlsym 查 ff_*_decoder 符号
+- `tools/patch_so_eac3.py` — 已废弃（方向错的实验，保留作教训）
