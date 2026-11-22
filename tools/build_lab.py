@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.205.apk"
-MOD_VER = "1.205-lab"
+OUT_NAME = "nplayer-lab-1.206.apk"
+MOD_VER = "1.206-lab"
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #

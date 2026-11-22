@@ -193,3 +193,69 @@ campos 只有 classes.dex 被改）。
 副作用待实测：如果 native 的坐标系是居中放置，只改高度可能导致位置偏移。
 日志会打出 `fixAspect WxH -> WxNH (video=... rect=... want=... err=...%)`，
 实测看是否真的修好且不歪。
+
+---
+
+## ★★ EAC3 铁证（2026-11-22 17:42 探针首次成功落盘）
+
+`nplab-eac3.txt` 终于拿到了（1.205 修好了 MediaStore 写入）。**41 条轨道**：
+
+```
+[0] name=hevc    enabled=true   trackType=1   fmt={width=3840, height=1604}
+[1] name=eac3    enabled=false  trackType=2   fmt={channel=6, sampleRate=48000}   <== SELECTED
+[2..40] name=subrip enabled=true trackType=0
+```
+
+`decoderType=1 (built-in)`，`isSPDIFOutput=false`，`selectedAudioStreamIndex=1`。
+
+### 结论（推翻此前所有假设）
+
+1. **Demuxer 完全认得 eac3** —— 名字对、6 声道对、48kHz 对。
+   所以「codec_id 填错」「avcodec_find_decoder 失败」这一串推断**全部不成立**。
+2. **音轨被正确选中**（`selectedAudioStreamIndex=1` 指向 [1]）。
+3. **唯一的异常是 `enabled=false`。**
+
+`K0()` 的语义：
+```java
+if (idx < 0) return true;
+if (trackInfo[idx].isEnabled()) return true;   // ← 这里是 false
+return isSPDIFOutput();                        // ← 也是 false
+```
+→ 返回 false → 弹「此编码解码器不受支持。(EAC3)」
+
+**所以真正要查的是：谁把 eac3 音轨设成了 enabled=false。**
+不是「解码器存不存在」，而是「音轨启用流程在哪一步失败」。
+最可能是 `selectTrack` → native 侧建解码器失败 → 回滚成 disabled。但目前 native
+不写 logcat，看不到失败点。
+
+下一步候选（待定）：
+- 在 `MediaPlayer.selectTrack` / `setTrackEnabled` 附近插桩，看调用有没有发出
+- 或者看 `getTrackInfo()` 里 enabled 是怎么算的（nPlayer 自己维护，还是问 native）
+- 1.118 那套「换 ffmpeg 库」确实无关：库里有 eac3、也注册了、demuxer 也认，
+  问题在音轨启用这一环
+
+---
+
+## 横屏满屏：skip 不是元凶，ASPECT_TOL 阈值太松
+
+1.205 强制 `g0` 的 skip=false 后实测：
+
+```
+17:42:42.218  竖屏  g0-in w=1440 h=601  skip=false → aspect=2.396 vs 2.394 ✔
+17:42:46.696  横屏  g0-in w=3168 h=1440 skip=false → aspect=2.200 vs 2.394 ✘
+```
+
+**skip 本来就是 false**，强制那一下完全没起作用。
+
+真正原因：`fixAspect` 的阈值是 12%，横屏误差只有 **8.1%**，被漏掉了。
+
+| 方向 | 容器 | 上层传入 | 比例 | 误差 | 应纠正为 |
+|---|---|---|---|---|---|
+| 竖屏 | 1440x3168 | 1440x3168 | 0.455 | **81%** | 1440x602 ✔ 已纠正 |
+| 横屏 | 3168x1440 | 3168x1440 | 2.200 | **8.1%** | 3168x1323 ✘ 漏了 |
+
+1.206 把 `ASPECT_TOL` 收到 **3%**。正常 letterbox 的误差应是 0.x% 级，
+3% 足够容纳整数取整。
+
+补充：转屏后 `mode` 从 1 变成 3（`toggleScreen` 在 1/3/2 间循环），
+但不管 mode 是几，判据都是「矩形比例 == 视频比例」，与 mode 无关。

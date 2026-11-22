@@ -357,13 +357,15 @@ public final class RotExt {
         State st = sStates.get(view);
         int rot = totalRot(st);
         setSurfaceRotation(view, rot);
-        // 1.204：去掉 logRect 的强去重（它按 w/h/mode/view尺寸 组签名，
-        // 布局过程中 view 尺寸每帧变，结果每次签名都不同 -> 去重失效 + 刷屏；
-        // 而真正要看的是「w/h 本身变没变」）。改成只按 w/h/rot 去重。
         logRect(view, w, h, rot);
         if (rot == 90 || rot == 270) {
             return h;
         }
+        // ★ 1.206：宽度方向也要纠正。
+        //   实测横屏（容器 3168x1440）上层传 g0(3168, 1440)，
+        //   比例 2.200 vs 视频 2.394 —— 满宽满高，上下没有黑边。
+        //   这里按视频比例收缩：若矩形太「高」，就保持宽度不变，
+        //   高度交给 rectH 收（两个方法必须一致，否则会算出不同的比例）。
         return w;
     }
     /** VideoViewV2.g0 入口：返回（必要时对调后的）落屏高。 */
@@ -396,6 +398,22 @@ public final class RotExt {
      *
      * @return 纠正后的 {w, h}；不需要纠正时返回 null
      */
+    /**
+     * 1.203/1.206：矩形比例纠正。
+     *
+     * 实测（OPPO PKJ110 + 3840x1604 mkv）：
+     *   竖屏 容器 1440x3168 → 上层传 1440x3168（比例 0.455，误差 81%）→ 需纠正
+     *   横屏 容器 3168x1440 → 上层传 3168x1440（比例 2.200，误差 8.1%）→ 也需纠正
+     *
+     * ★ 1.206 修：阈值原来是 12%，横屏那个 8.1% 的误差正好被漏掉，
+     *   导致横屏满屏没黑边（用户看到的"略微拉伸"）。收到 3%：
+     *   正常 letterbox 缩放算出来的矩形误差应该是 0.x% 级，
+     *   3% 足够容纳 View 整数取整和容器尺寸的小幅差异。
+     *
+     * 只在 rot==0/180 时介入；90/270 走原有的宽高对调路径，不碰。
+     */
+    private static final double ASPECT_TOL = 0.03;
+
     private static int[] fixAspect(State st, int w, int h) {
         if (st == null || st.rawW <= 0 || st.rawH <= 0) {
             return null;
@@ -406,10 +424,10 @@ public final class RotExt {
         double videoAspect = (double) st.rawW / (double) st.rawH;
         double rectAspect = (double) w / (double) h;
         double err = Math.abs(rectAspect - videoAspect) / videoAspect;
-        if (err <= 0.12) {
+        if (err <= ASPECT_TOL) {
             return null; // 比例基本对，不插手
         }
-        // 保持宽度，按视频比例算高
+        // 保持宽度（宽度已经等于容器宽，是对的），按视频比例算高
         int nh = (int) Math.round(w / videoAspect);
         if (nh <= 0) {
             return null;
