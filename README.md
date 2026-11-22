@@ -27,21 +27,49 @@ notes/     结论与证据
 out/       产物（gitignore）
 ```
 
-## 诊断 APK 怎么用
+## 操作步骤（按顺序走）
+
+### 第 1 步：装诊断 APK，看系统底子
 
 ```bash
 python tools/build_diag.py
-# 产物 out/nplayer-lab-diag.apk
 adb install -r out/nplayer-lab-diag.apk
 adb shell am start -n com.nplayerlab.diag/.DiagActivity
-# 屏幕上看结果，同时写入 Download/nplayer-lab-diag.txt
-adb shell cat /sdcard/Download/nplayer-lab-diag.txt
 ```
+
+屏幕上看结果，同时写进 `Download/nplayer-lab-diag.txt`。
 
 它回答三个问题：
 - 系统到底有没有 `audio/eac3` 解码器？（声明 / findDecoderForFormat / 真 create 三重验证）
 - 有没有 `video/dolby-vision`？支持哪些 profile？
 - 设备声明的 HDR 类型里有没有 DOLBY_VISION？
+
+### 第 2 步：播 EAC3 片源，抓 nPlayer 的实际解码路径
+
+```bash
+# 先在 nPlayer 里打开一个 EAC3 片源，播 10 秒以上
+python tools/capture_eac3.py
+```
+
+或者让它清日志并倒计时，你在这段时间去播：
+
+```bash
+python tools/capture_eac3.py --watch --wait 25
+```
+
+产出 `out/eac3-capture-<时间>.txt`，末尾自带判读摘要。
+
+**为什么要第 2 步**：诊断 APK 只能证明「系统有没有解码器」。
+真正要证的是「nPlayer 在解码器创建失败后有没有回退到 FFmpegAudioDecoder」——
+这只有播的时候抓 logcat 才能看到。
+
+### 判读方式
+
+| 诊断 APK 说 | 抓包说 | 结论 |
+|---|---|---|
+| 无 eac3 | 无 FFmpegAudioDecoder | 确认根因：硬解失败无回退 → 做 native 强制软解 |
+| 无 eac3 | 有 FFmpegAudioDecoder | 软解调了但有问题 → 查 open 参数/采样格式/声道 |
+| 有 eac3 | — | 问题不在解码器 → 查直通开关、渲染器、音轨选择 |
 
 ## 当前判断（2026-11-22）
 
