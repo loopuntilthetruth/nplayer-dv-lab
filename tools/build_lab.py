@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.223.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
-MOD_VER = "1.223-lab"
+OUT_NAME = "nplayer-lab-1.235.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
+MOD_VER = "1.235-lab"
 
 # 要打的 so（内外层路径相同）
 SO_TARGET = 'lib/arm64-v8a/libffmpeg.so'
@@ -106,6 +106,27 @@ DV_NPLAYER_METHOD = '.method public onCreate(Landroid/os/Bundle;)V'
 DV_NPLAYER_PATCH = '''
     # [PATCH-DVLOAD2] 播放界面入口也载入 DV hook
     invoke-static {}, Lcom/nplayerlab/dv/NpDvHook;->syncFromFlag()V
+'''
+
+# 重载后恢复进度：PlayerActivityV2.r(MediaPlayer,II) 是视频尺寸变化回调，
+# 此时播放器已就绪，适合 seek。原方法是空的，注入无副作用。
+# 菜单关闭时应用待生效的 DV 开关并重载（菜单开着 recreate 会丢焦点）
+DV_MENUCLOSE_METHOD = '.method private hideMenuLayout()V'
+DV_MENUCLOSE_PATCH = '''
+    # [PATCH-DVMENUCLOSE] 菜单关闭时应用 DV 开关变更并重载
+    invoke-static {p0}, Lcom/nplayerlab/dv/DvMenuRow;->onMenuClosed(Landroid/view/View;)V
+'''
+DV_RESTORE_METHOD = '.method public r(Lcom/newin/nplayer/media/MediaPlayer;II)V'
+DV_RESTORE_PATCH = '''
+    # [PATCH-DVRESTORE] 记下当前 player 实例，重载后用它 seek
+    #   为什么用 sput-object 而不是当参数传：参数描述符会写成
+    #   Lcom/newin/nplayer/media/MediaPlayer;，我们的类不依赖它，
+    #   写 Object 又对不上 -> NoSuchMethodError（1.225 就是这么崩的）。
+    #   静态字段类型是 Object，MediaPlayer 天然是 Object，赋值合法。
+    sput-object p1, Lcom/nplayerlab/dv/DvRestore;->sPlayer:Ljava/lang/Object;
+    sput p2, Lcom/nplayerlab/dv/DvRestore;->sW:I
+    sput p3, Lcom/nplayerlab/dv/DvRestore;->sH:I
+    invoke-static {p2, p3}, Lcom/nplayerlab/dv/DvRestore;->onVideoReady(II)V
 '''
 DV_ONCREATE_PATCH = '''
     # [PATCH-DVLOAD] 播放界面一进来就载入 DV hook，不等 PlayerServiceV2
@@ -209,6 +230,8 @@ def check_inject_targets():
         ('AudioProbe', 'onSelectTrack'),
         ('NpDvHook',   'syncFromFlag'),
         ('DvToggle',   'onKeyUp'),
+        ('DvMenuRow',  'insert'),
+        ('DvMenuRow',  'onMenuClosed'),
     ]
     java_files = {}
     for root, _, files in os.walk(EXT_SRC):
@@ -224,7 +247,20 @@ def check_inject_targets():
         src = open(path, encoding='utf-8').read()
         pat = _re.compile(r'[^\w]' + _re.escape(meth) + r'[ 	]*\(')
         if not pat.search(src):
-            problems.append(cls + '.' + meth)
+            problems.append(cls + '.' + meth + '（方法不存在）')
+            continue
+        # 被 smali 调用 = 从 nPlayer 的 dex 跨包访问，方法必须 public static。
+        # 踩过：DvRestore 写成包内可见，运行时 IllegalAccessError。
+        mline = ''
+        for ln in src.split(chr(10)):
+            _t = ln.strip()
+            if pat.search(ln) and '(' in ln and not _t.startswith('*') and not _t.startswith('//') and not _t.startswith('/*'):
+                mline = ln
+                break
+        if 'public' not in mline:
+            problems.append(cls + '.' + meth + '（不是 public，跨 dex 访问会 IllegalAccessError）')
+        if 'static' not in mline:
+            problems.append(cls + '.' + meth + '（不是 static，smali invoke-static 调用不了）')
     if problems:
         raise SystemExit(
             '以下方法被 smali 注入调用，但 Java 源码里不存在（会 NoSuchMethodError）: '
@@ -247,7 +283,12 @@ def build_ext_dex():
     #   com.nplayerlab.dv.NpDvHook —— DV 开关（功能，两种模式都要）
     srcs = [os.path.join(EXT_SRC, 'RotExt.java'),
             os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'NpDvHook.java'),
-            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvToggle.java')]
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvToggle.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvMenuToggle.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvPos.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvReloader.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvRestore.java'),
+            os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvMenuRow.java')]
     if not RELEASE:
         srcs.append(os.path.join(EXT_SRC, 'AudioProbe.java'))
     for s_ in srcs:
@@ -485,6 +526,62 @@ def patch_dv_hook(smali_dir):
 
 
 
+
+def patch_dv_menu(smali_dir):
+    """往三点菜单里插入「杜比视界」开关行。
+
+    做法：在 MediaControllerV2.init() 里、mMenuLayout 被 findViewById 绑定之后，
+    调 DvMenuRow.insert(menuLayout) 用代码 addView 一行 Switch。
+    不改布局 XML，不碰 resources.arsc。
+    """
+    p = os.path.join(smali_dir,
+                     "com/newin/nplayer/media/widget/MediaControllerV2.smali")
+    if not os.path.exists(p):
+        print("  [dv] 找不到 MediaControllerV2.smali，跳过菜单注入")
+        return False
+    src = open(p, "r", encoding="utf-8").read()
+    if "PATCH-DVMENU" in src:
+        print("  [dv] 菜单注入已存在，跳过")
+        return True
+
+    # 找 mMenuLayout 的 iput-object（findViewById 绑定处）
+    key = "iput-object v5, p0, Lcom/newin/nplayer/media/widget/MediaControllerV2;->mMenuLayout:Landroid/view/View;"
+    i = src.find(key)
+    if i < 0:
+        # 寄存器编号可能不是 v5，退化用正则
+        import re as _re
+        m = _re.search(r"iput-object (v\d+), p0, Lcom/newin/nplayer/media/widget/MediaControllerV2;->mMenuLayout:Landroid/view/View;", src)
+        if not m:
+            print("  [dv] 未找到 mMenuLayout 绑定处，跳过菜单注入")
+            return False
+        reg = m.group(1)
+        i = m.start()
+        key = m.group(0)
+    else:
+        import re as _re
+        reg = _re.search(r"iput-object (v\d+),", key).group(1)
+
+    j = src.index(chr(10), i) + 1
+    patch = (chr(10) + "    # [PATCH-DVMENU] 在菜单容器里插入杜比视界开关行" + chr(10) +
+             "    invoke-static {" + reg + "}, Lcom/nplayerlab/dv/DvMenuRow;" +
+             "->insert(Landroid/view/View;)V" + chr(10))
+    src = src[:j] + patch + src[j:]
+    open(p, "w", encoding="utf-8", newline=chr(10)).write(src)
+    print("  [dv] 已插入菜单开关行（寄存器 " + reg + "）")
+
+    # 菜单关闭时应用变更并重载
+    src2 = open(p, "r", encoding="utf-8").read()
+    if "PATCH-DVMENUCLOSE" not in src2:
+        k = src2.find(DV_MENUCLOSE_METHOD)
+        if k >= 0:
+            m2 = src2.find(chr(10), src2.find(".registers", k))
+            if m2 >= 0:
+                src2 = src2[:m2 + 1] + DV_MENUCLOSE_PATCH + src2[m2 + 1:]
+                open(p, "w", encoding="utf-8", newline=chr(10)).write(src2)
+                print("  [dv] 已注入菜单关闭重载")
+    return True
+
+
 def patch_dv_key(smali_dir):
     """在 PlayerActivityV2.onKeyUp 开头插入长按音量上键的逻辑。"""
     p = os.path.join(smali_dir, DV_KEY_FILE)
@@ -531,6 +628,17 @@ def patch_dv_key(smali_dir):
                     s3 = s3[:m2 + 1] + DV_NPLAYER_PATCH + s3[m2 + 1:]
                     open(p2, 'w', encoding='utf-8', newline=chr(10)).write(s3)
                     print('  [dv] 已注入 NPlayerActivity 载入')
+
+    # 重载后恢复进度：注入 r(MediaPlayer,II)
+    src3 = open(p, "r", encoding="utf-8").read()
+    if "PATCH-DVRESTORE" not in src3:
+        k3 = src3.find(DV_RESTORE_METHOD)
+        if k3 >= 0:
+            m3 = src3.find(chr(10), src3.find(".registers", k3))
+            if m3 >= 0:
+                src3 = src3[:m3 + 1] + DV_RESTORE_PATCH + src3[m3 + 1:]
+                open(p, "w", encoding="utf-8", newline=chr(10)).write(src3)
+                print("  [dv] 已注入重载后恢复进度")
     return True
 
 
@@ -619,6 +727,8 @@ def cmd_build():
     # ★ 1.205：VideoViewV2 在另一个 dex（classes2），g0 的 skip 强制要在那边改。
     #   做法：反汇编那个 dex → 注入 g0 → 重打，和 PlayerServiceV2 那轮分开处理。
     vv2_dex = find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/media/widget/VideoViewV2;')
+    # DV 菜单开关的注入目标也在 classes2（MediaControllerV2）
+    mc2_dex = find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/media/widget/MediaControllerV2;')
     g0_dex = None
     g0_new_dex = None
     if vv2_dex != dex_name:
@@ -632,20 +742,19 @@ def cmd_build():
         vtmp = os.path.join(WORK, 'vv2.dex')
         open(vtmp, 'wb').write(vv2_raw)
         sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', vtmp, '-o', vdir])
-        # release 不碰 classes2（没有任何注入），保持原样
+        # DV 菜单开关是功能（不是诊断），两种模式都注入
+        changed = patch_dv_menu(vdir)
         if not RELEASE:
-            changed = patch_g0_force(vdir)
+            changed = patch_g0_force(vdir) or changed
             changed = patch_select_track(vdir) or changed
-            if changed:
-                vout = os.path.join(WORK, 'vv2-patched.dex')
-                if os.path.exists(vout):
-                    os.remove(vout)
-                sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', vdir, '-o', vout])
-                g0_dex = vv2_dex
-                g0_new_dex = open(vout, 'rb').read()
-                print('  %s: %d -> %d bytes' % (vv2_dex, len(vv2_raw), len(g0_new_dex)))
-        else:
-            print('  release 模式：classes2 不注入（g0/selectTrack 观察点已移除）')
+        if changed:
+            vout = os.path.join(WORK, 'vv2-patched.dex')
+            if os.path.exists(vout):
+                os.remove(vout)
+            sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', vdir, '-o', vout])
+            g0_dex = vv2_dex
+            g0_new_dex = open(vout, 'rb').read()
+            print('  %s: %d -> %d bytes' % (vv2_dex, len(vv2_raw), len(g0_new_dex)))
     else:
         print('  VideoViewV2 和 PlayerServiceV2 同 dex，跳过 g0 注入')
 

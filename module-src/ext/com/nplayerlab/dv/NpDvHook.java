@@ -57,7 +57,7 @@ public final class NpDvHook {
      * 排查「注入到底有没有执行」时几次都抓不到日志，白等。
      * 文件落盘后 adb pull 或直接用文件管理器就能看。
      */
-    private static void trace(String msg) {
+    static void trace(String msg) {
         try {
             File f = new File("/sdcard/Download/nplab-dv.log");
             java.io.FileWriter w = new java.io.FileWriter(f, true);

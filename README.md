@@ -3,9 +3,37 @@
 nPlayer 1.8.0.7 的改装项目。目标两件事：
 
 1. **EAC3 / TrueHD / MLP 软解** —— ✅ **已完成**（1.213）
-2. **Dolby Vision** —— 待办
+2. **Dolby Vision** —— ✅ **已完成**（1.235）
 
-稳定版在 `D:\Documents\vibe_coding\nplayer`（1.117），**不动它**。
+稳定版在 `D:/Documents/vibe_coding/nplayer`（1.118），**不动它**。
+
+---
+
+## Dolby Vision 已解决（1.235）
+
+真机实测（OPPO PKJ110 / 骁龙 8 Gen3 / Android 17），P5 片源从偏绿恢复正常出画。
+
+**根因**：nPlayer 不走 `AMediaCodec_createDecoderByType(mime)`，
+而是硬编码组件名调 `createCodecByName("c2.qti.hevc.decoder")`。
+P5 是 ICtCp，被通用 HEVC 解码器按 YCbCr 解释 → 偏绿。
+
+**修法**：hook `dlsym`，把 `hevc.decoder` 换成 `c2.qti.dv.decoder`。
+
+**用法**：三点菜单 →「解码器」下面的「杜比视界」开关 → 拨动即生效，
+关菜单后自动重载 + 恢复进度 + 自动开播。
+
+详细实现与踩坑记录见 `notes/dv-p5-solved.md`。
+
+### 全片源验证
+
+| 片源 | 结果 |
+|---|---|
+| H.264 | 正常（不介入，组件名不含 hevc） |
+| 普通 H.265 | 正常 |
+| DV P8 | 正常，与不开肉眼无差别 |
+| DV P5 | **从偏绿变正常** |
+
+判断方法：片源发绿 = P5，打开开关。
 
 ---
 
