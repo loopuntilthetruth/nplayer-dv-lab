@@ -69,6 +69,7 @@ public final class RotExt {
         boolean loggedSize; // 每个 URL 只打一次 size 日志
         String lastSizeSig; // 1.106：b0 事件去重
         String lastRectSig; // g0 日志去重
+        String lastFixSig;  // fixAspect 日志去重（1.204）
         int rawW, rawH;    // b0 上报的宽高（仅记录用）
     }
 
@@ -331,6 +332,9 @@ public final class RotExt {
         State st = sStates.get(view);
         int rot = totalRot(st);
         setSurfaceRotation(view, rot);
+        // 1.204：去掉 logRect 的强去重（它按 w/h/mode/view尺寸 组签名，
+        // 布局过程中 view 尺寸每帧变，结果每次签名都不同 -> 去重失效 + 刷屏；
+        // 而真正要看的是「w/h 本身变没变」）。改成只按 w/h/rot 去重。
         logRect(view, w, h, rot);
         if (rot == 90 || rot == 270) {
             return h;
@@ -351,7 +355,6 @@ public final class RotExt {
         }
         return h;
     }
-
     /**
      * 1.203：矩形比例纠正。
      *
@@ -386,11 +389,17 @@ public final class RotExt {
         if (nh <= 0) {
             return null;
         }
-        log("fixAspect " + w + "x" + h + " -> " + w + "x" + nh
-                + " (video=" + st.rawW + "x" + st.rawH
-                + " rect=" + String.format(java.util.Locale.US, "%.3f", rectAspect)
-                + " want=" + String.format(java.util.Locale.US, "%.3f", videoAspect)
-                + " err=" + String.format(java.util.Locale.US, "%.1f%%", err * 100) + ")");
+        // ★ 去重：g0 每帧都调，这里每帧都会命中。只在参数变化时打一次日志，
+        //   否则 1 秒刷 80 多行，logcat 环被冲掉、诊断反而失效。
+        String sig = w + "x" + h + "->" + nh + "@" + st.rawW + "x" + st.rawH;
+        if (!sig.equals(st.lastFixSig)) {
+            st.lastFixSig = sig;
+            log("fixAspect " + w + "x" + h + " -> " + w + "x" + nh
+                    + " (video=" + st.rawW + "x" + st.rawH
+                    + " rect=" + String.format(java.util.Locale.US, "%.3f", rectAspect)
+                    + " want=" + String.format(java.util.Locale.US, "%.3f", videoAspect)
+                    + " err=" + String.format(java.util.Locale.US, "%.1f%%", err * 100) + ")");
+        }
         return new int[]{w, nh};
     }
 
@@ -1167,8 +1176,15 @@ public final class RotExt {
 
     private static void logRect(View view, int w, int h, int rot) {
         State st = sStates.get(view);
-        // 1.202：记录入参（native 算出的矩形）+ view 实际尺寸 + 当前缩放模式，
-        // 才能分清「native 给的矩形本身不对」还是「布局层又把它改了」。
+        // ★ 去重必须放在反射之前。g0 每帧都调，一次反射 getMethod 在 4K 播放时
+        //   是真能感觉到的开销（1.203 实测每秒 80+ 次）。
+        String sig = w + "x" + h + "@" + rot;
+        if (st != null && sig.equals(st.lastRectSig)) {
+            return;
+        }
+        if (st != null) {
+            st.lastRectSig = sig;
+        }
         int vm = -1;
         try {
             Method g = view.getClass().getMethod("getScalingMode");
@@ -1177,14 +1193,6 @@ public final class RotExt {
                 vm = (Integer) o;
             }
         } catch (Throwable ignored) {
-        }
-        String sig = w + "x" + h + "@" + rot + "m" + vm
-                + "v" + view.getWidth() + "x" + view.getHeight();
-        if (st != null && sig.equals(st.lastRectSig)) {
-            return; // 同样的矩形不重复打（1.92 教训：每帧打会被系统限流丢日志）
-        }
-        if (st != null) {
-            st.lastRectSig = sig;
         }
         // 1.99：完整历史进环形缓冲（step 诊断文件导出，定位拉伸用）
         synchronized (sRectLog) {

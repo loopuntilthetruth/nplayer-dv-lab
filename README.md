@@ -123,7 +123,7 @@ codec_id = 0x15028 与 FFmpeg 枚举一致。软解类 `FFmpegAudioDecoder` 完�
 ```bash
 python tools/build_lab.py build      # 2 分钟左右（要反汇编两个 dex）
 python tools/build_lab.py verify
-adb install -r out/nplayer-lab-1.202.apk
+adb install -r out/nplayer-lab-1.204.apk
 ```
 
 装好后**做两件事**：
@@ -139,6 +139,20 @@ adb shell cat /sdcard/Download/nplab-smb.txt     # SMB 旋转解析全链路
 ```
 
 或直接 `adb logcat -s nplab:V RotExt:V`。
+
+### 1.204 相对 1.203 修了什么（收尾）
+
+1.203 让画面正常了，但有两个副作用：
+
+1. **`fixAspect` 日志刷屏**：`g0` 每帧调用，`fixAspect` 每帧命中，
+   1 秒打出 80+ 行，把 logcat 环形缓冲冲掉，诊断反而失效。
+   → 加 `lastFixSig` 去重，只在参数变化时打一次。
+2. **`logRect` 每帧做反射**：`getMethod("getScalingMode")` 原本在去重**之前**，
+   等于每帧一次反射查找；而且签名里含 `view.getWidth/Height`，
+   布局过程中这两个值每帧在变 → 去重完全失效。
+   → 签名改成只看 `w x h @ rot`，且反射挪到去重之后。
+
+画面表现应与 1.203 完全一致，只是日志干净了、少了每帧反射开销。
 
 ### 1.202 相对 1.201 修了什么
 
