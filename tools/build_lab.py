@@ -30,6 +30,7 @@
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -66,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = 'nplayer-lab-1.201.apk'
-MOD_VER = '1.201-lab'
+OUT_NAME = "nplayer-lab-1.202.apk"
+MOD_VER = "1.202-lab"
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -138,7 +139,7 @@ def build_ext_dex():
     for f in os.listdir(os.path.join(cls, 'ext')):
         if f.endswith('.class'):
             os.remove(os.path.join(cls, 'ext', f))
-    srcs = [os.path.join(EXT_SRC, 'AudioProbe.java')]
+    srcs = [os.path.join(EXT_SRC, f) for f in ('AudioProbe.java', 'RotExt.java')]
     sh([os.path.join(JAVA_HOME, 'bin', 'javac.exe'), '-encoding', 'UTF-8',
         '-source', '8', '-target', '8', '-bootclasspath', ANDROID_JAR,
         '-d', cls] + srcs)
@@ -147,6 +148,105 @@ def build_ext_dex():
     print('  ext classes:', len(classes))
     sh([D8, '--min-api', '28', '--lib', ANDROID_JAR, '--output', dexdir] + classes)
     return open(os.path.join(dexdir, 'classes.dex'), 'rb').read()
+
+
+def find_dex_with(inner_bytes, needle, label):
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+        names = sorted(n for n in z.namelist() if re.match(r'classes\d*\.dex$', n))
+        for n in names:
+            if needle in z.read(n):
+                return n
+    raise SystemExit('内层没找到含 %s 的 dex' % label)
+
+
+def _dex_defined_classes(d):
+    """解析 dex 的 class_defs，返回该 dex **定义**的全部类名（Lxxx; 形式）。
+
+    为什么不能用 `b'Lext/RotExt;' in dex_bytes` 判断归属：
+    那只说明这个 dex **引用了**该类（比如别的类 invoke-static 它），
+    不代表定义在这里。踩过一次：classes2 只是引用，真正定义在 classes3。
+    """
+    import struct
+    string_ids_size = struct.unpack_from('<I', d, 0x38)[0]
+    string_ids_off = struct.unpack_from('<I', d, 0x3c)[0]
+    type_ids_off = struct.unpack_from('<I', d, 0x44)[0]
+    class_defs_size = struct.unpack_from('<I', d, 0x60)[0]
+    class_defs_off = struct.unpack_from('<I', d, 0x64)[0]
+
+    def getstr(idx):
+        off = struct.unpack_from('<I', d, string_ids_off + idx * 4)[0]
+        p = off
+        while d[p] & 0x80:
+            p += 1
+        p += 1
+        e = d.index(b'\0', p)
+        return d[p:e]
+
+    out = []
+    for i in range(class_defs_size):
+        class_idx = struct.unpack_from('<I', d, class_defs_off + i * 32)[0]
+        type_idx = struct.unpack_from('<I', d, type_ids_off + class_idx * 4)[0]
+        out.append(getstr(type_idx))
+    return out
+
+
+def find_dex_defining(inner_bytes, class_name):
+    """找出**定义**了 class_name 的 dex。"""
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+        names = sorted(n for n in z.namelist() if re.match(r'classes\d*\.dex$', n))
+        for n in names:
+            d = z.read(n)
+            if class_name in _dex_defined_classes(d):
+                return n
+    raise SystemExit('没有任何 dex 定义 %s' % class_name.decode())
+
+
+def strip_and_rebuild_dex(inner_bytes, dex_name, drop_prefixes):
+    """从指定 dex 里删掉给定的类文件，然后重新打包。
+
+    为什么必须删：RotExt 在 classes2.dex 里有一份旧实现（1.117 的 8s 超时版本），
+    我们把新版编进 classes4.dex。两个同名类共存时，**ART 会按 dex 顺序取先找到的**，
+    classes2 在 classes4 之前 → 实际生效的仍是旧的 8s 超时版本，改动完全白做。
+
+    做法：baksmali 反汇编 → 删 smali 文件 → smali 重打。
+    只删不增，不会破坏其他类。
+    """
+    print('  反汇编 %s 准备删旧类' % dex_name)
+    with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+        dex = z.read(dex_name)
+
+    sdir = os.path.join(WORK, 'strip-' + dex_name.replace('.', '_'))
+    if os.path.isdir(sdir):
+        shutil.rmtree(sdir, ignore_errors=True)
+    os.makedirs(sdir, exist_ok=True)
+    tmp = os.path.join(WORK, 'strip-tmp.dex')
+    open(tmp, 'wb').write(dex)
+    sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmp, '-o', sdir])
+
+    removed = []
+    for root, _, files in os.walk(sdir):
+        for f in files:
+            if not f.endswith('.smali'):
+                continue
+            full = os.path.join(root, f)
+            rel = os.path.relpath(full, sdir).replace('\\', '/')
+            for pre in drop_prefixes:
+                if rel.startswith(pre):
+                    os.remove(full)
+                    removed.append(rel)
+                    break
+    if not removed:
+        print('  !! 没删到任何类，检查前缀:', drop_prefixes)
+        raise SystemExit('删类失败')
+    print('  删除', len(removed), '个 smali:', removed[:5])
+
+    outdex = os.path.join(WORK, 'stripped.dex')
+    if os.path.exists(outdex):
+        os.remove(outdex)
+    sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', sdir, '-o', outdex])
+    nd = open(outdex, 'rb').read()
+    print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(nd)))
+    return nd
 
 
 def patch_probe(smali_dir):
@@ -206,7 +306,21 @@ def cmd_build():
         os.remove(outdex)
     sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', smali_dir, '-o', outdex])
     new_dex = open(outdex, 'rb').read()
-    print('  dex: %d -> %d bytes' % (len(dex), len(new_dex)))
+    print('  %s: %d -> %d bytes' % (dex_name, len(dex), len(new_dex)))
+
+    # ★ 关键：RotExt 旧版在 classes2.dex，新版编进 classes4.dex。
+    #   同名类共存时 ART 取先出现的 —— classes2 在前，旧版会赢，改动全白做。
+    #   所以必须把 classes2 里的 ext/RotExt* 全部删掉。
+    # ★ 必须按「类定义」找，不能按字符串引用找。
+    #   踩过：classes2.dex 里只是 invoke-static Lext/RotExt; 的**引用**，
+    #   真正的定义在 classes3.dex（27KB 的 ext 专包）。按引用找会删错文件、
+    #   删不到任何 smali，然后白跑一轮。
+    rot_dex = find_dex_defining(inner_bytes, b'Lext/RotExt;')
+    print('  旧 RotExt 定义在', rot_dex)
+    if rot_dex == dex_name:
+        raise SystemExit('RotExt 和 PlayerServiceV2 在同一个 dex，需要合并处理，未实现')
+    stripped_dex = strip_and_rebuild_dex(inner_bytes, rot_dex, ('ext/RotExt',))
+
     ext_dex = build_ext_dex()
     print('  ext dex:', len(ext_dex), 'bytes')
 
@@ -226,6 +340,8 @@ def cmd_build():
             data = zin.read(item.filename)
             if item.filename == dex_name:
                 data = new_dex
+            elif item.filename == rot_dex:
+                data = stripped_dex
             # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
             # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
             zout.writestr(item, data)

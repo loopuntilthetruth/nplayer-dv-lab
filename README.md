@@ -118,28 +118,56 @@ codec_id = 0x15028 与 FFmpeg 枚举一致。软解类 `FFmpegAudioDecoder` 完�
 
 ## 操作步骤
 
-### 第 1 步：装 lab 包，播 EAC3，抓探针输出
+### 第 1 步：装 lab 包，播 EAC3 + 竖屏视频，抓两份日志
 
 ```bash
-python tools/build_lab.py build      # 60 秒左右
+python tools/build_lab.py build      # 2 分钟左右（要反汇编两个 dex）
 python tools/build_lab.py verify
-adb install -r out/nplayer-lab-1.201.apk
-
-# 装好后在 nPlayer 里打开 EAC3 片源，播 10 秒
-adb logcat -s nplab:V
-# 或直接取文件：
-adb shell cat /sdcard/Download/nplab-eac3.txt
+adb install -r out/nplayer-lab-1.202.apk
 ```
 
-lab 包 = 1.117 原样 + 一个只读探针，挂在 `PlayerServiceV2.l0()`（音频直通判定入口）。
-它打印：
-- `getDecoderType()`（1=内置，2/3=UPnP）
-- `getSelectedAudioStreamIndex()` / `isSPDIFOutput()`
-- 每条音轨的 `name` / `enabled` / `MediaFormat`（含 mime、采样率、声道数）
+装好后**做两件事**：
 
-这三个值正好是 `K0()` 判断要不要弹「此编码解码器不受支持」的输入。
+1. 播一个 EAC3 片源 10 秒（验证音频）
+2. 从 NAS/SMB 打开那个会拉伸的竖屏视频（验证画面比例）
 
-### 判读表
+然后取两份日志：
+
+```bash
+adb shell cat /sdcard/Download/nplab-eac3.txt    # 音频探针
+adb shell cat /sdcard/Download/nplab-smb.txt     # SMB 旋转解析全链路
+```
+
+或直接 `adb logcat -s nplab:V RotExt:V`。
+
+### 1.202 相对 1.201 修了什么
+
+**画面拉伸**：定位到 `RotExt.readRotationFromContainer` 的两个问题。
+
+```java
+// 旧：总超时 8 秒，SMB 上拉 16MB moov 根本不够
+private static final long READ_TIMEOUT_MS = 8000;
+
+// readAt 里：只要拿到部分数据就算成功
+failed = total == 0;   // ← 拉一半也返回，得到截断的 moov
+```
+
+截断的 moov 解析不出 tkhd 矩阵 → `rot=0` → 不做宽高对调 → 竖屏拉伸。
+
+改成**空闲超时**（连续 5 秒无新数据才判失败，总上限 30 秒），
+并且在 `readAt` / `readRotationFromContainer` 的每个失败点都记 `scanLog`，
+最终落盘到 `nplab-smb.txt`，能直接看出卡在第几跳、moov 是否完整。
+
+**同时修掉一个会白干整个构建的坑**：RotExt 旧版定义在 `classes3.dex`，
+新版编进 `classes4.dex`。同名类共存时 ART 取先出现的 → classes3 在 classes4 之前，
+**旧版会赢，所有改动失效**。构建脚本现在会先把 classes3 里的
+`ext/RotExt*` 全部删掉再打包（7 个 smali：RotExt + 5 个内部类 + State）。
+
+判断 dex 归属必须按**类定义**看（解析 `class_defs`），
+不能搜字节串——`classes2.dex` 里只是 `invoke-static Lext/RotExt;` 的**引用**，
+按引用找会删错文件、删不到东西然后白跑一轮。
+
+### 判读表 — EAC3
 
 | 探针看到 | 含义 | 下一步 |
 |---|---|---|
@@ -147,6 +175,16 @@ lab 包 = 1.117 原样 + 一个只读探针，挂在 `PlayerServiceV2.l0()`（�
 | 音轨 mime 是别的（如 `audio/ac3`） | Demuxer 认错了 | 补 codec 映射 |
 | 有音轨但 `name` 为空/null | Demuxer 完全没识别 | 查 demuxer |
 | enabled=true 但没声音 | 解码成功，问题在渲染/输出 | 查 AudioTrack / 声道映射 |
+
+### 判读表 — 画面比例（看 `nplab-smb.txt`）
+
+| 看到 | 含义 |
+|---|---|
+| `最终 rot=90/180/270` 但画面还是拉伸 | 解析对了，问题在布局（对调没生效） |
+| `最终 rot=0` + `moov 不完整` | 超时导致 moov 截断 → 1.202 已放宽，若仍出现说明要更大 |
+| `最终 rot=0` + `hop0 head短/空` | URLConnection 根本读不到数据（SMB 连接问题） |
+| `最终 rot=0` + `未见 moov` | 盒子链扫了 32 跳没找到 moov（文件结构特殊） |
+| `moov解析 rot=0` | 找到 moov 但 tkhd 里矩阵是单位阵（文件本身没旋转标记） |
 
 ### 第 2 步（可选）：对比实验
 
