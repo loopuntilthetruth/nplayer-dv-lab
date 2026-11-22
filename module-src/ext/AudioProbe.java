@@ -60,6 +60,7 @@ public final class AudioProbe {
             Class<?> c = mp.getClass();
 
             sb.append("\n  class=").append(c.getName());
+            sb.append("\n  downmix=").append(sDownmixResult);
 
             // decoderType：1=内置解码器；2/3=UPnP 投屏
             try {
@@ -87,35 +88,40 @@ public final class AudioProbe {
                 sb.append("\n  isSPDIFOutput: ").append(t);
             }
 
-            // ★ 1.207/1.208：直接打印 native 给的原始 JSON（getTrackNative）。
-            //   TrackInfo.init() 从这段 JSON 里读 "enabled"，这里能看到 native 的原话。
+            // ★ 1.209：从 mMediaPlayer 字段取出真正的 native 实现对象再反射。
             //
-            //   1.207 这里输出为空：getTrackCountNative/getTrackNative 定义在
-            //   NewinMediaPlayer 上，而 mp.getClass() 是 MediaPlayer（包装类），
-            //   反射找不到、异常又被 catch 吞了。1.208 改成查整个继承链 + 打异常。
+            //   1.207/1.208 一直输出 "找不到 getTrackCountNative"：
+            //   因为 getTrackCountNative / getTrackNative 是 **NewinMediaPlayer** 的
+            //   native 方法，而 mp 是 MediaPlayer（包装类），它没有继承 NewinMediaPlayer，
+            //   只是持有一个 private IMediaPlayer mMediaPlayer 字段。
+            //   必须先把真实对象从字段里挖出来。
             sb.append("\n  --- getTrackNative 原始 JSON ---");
             try {
-                Method cntM = findMethodDeep(c, "getTrackCountNative");
-                if (cntM == null) {
-                    sb.append("\n  !! 找不到 getTrackCountNative");
-                } else {
-                    int n = (Integer) cntM.invoke(mp);
-                    sb.append("\n  trackCountNative=").append(n);
-                    Method gtM = findMethodDeep(c, "getTrackNative", int.class);
-                    if (gtM == null) {
-                        sb.append("\n  !! 找不到 getTrackNative");
+                Object impl = fieldOf(mp.getClass(), mp, "mMediaPlayer");
+                sb.append("\n  impl=").append(impl == null ? "null" : impl.getClass().getName());
+                if (impl != null) {
+                    Class<?> ic = impl.getClass();
+                    Method cntM = findMethodDeep(ic, "getTrackCountNative");
+                    if (cntM == null) {
+                        sb.append("\n  !! impl 上也没有 getTrackCountNative");
                     } else {
-                        // 只打前几条（视频+音频），字幕太多没意义
-                        int lim = Math.min(n, 3);
-                        for (int i = 0; i < lim; i++) {
-                            try {
-                                String js = (String) gtM.invoke(mp, i);
-                                sb.append("\n  [").append(i).append("] ").append(js);
-                            } catch (Throwable t) {
-                                sb.append("\n  [").append(i).append("] ERR ").append(t);
+                        int n = (Integer) cntM.invoke(impl);
+                        sb.append("\n  trackCountNative=").append(n);
+                        Method gtM = findMethodDeep(ic, "getTrackNative", int.class);
+                        if (gtM == null) {
+                            sb.append("\n  !! impl 上也没有 getTrackNative");
+                        } else {
+                            int lim = Math.min(n, 3);
+                            for (int i = 0; i < lim; i++) {
+                                try {
+                                    String js = (String) gtM.invoke(impl, i);
+                                    sb.append("\n  [").append(i).append("] ").append(js);
+                                } catch (Throwable t) {
+                                    sb.append("\n  [").append(i).append("] ERR ").append(t);
+                                }
                             }
+                            if (n > lim) sb.append("\n  ... 共 ").append(n).append(" 条");
                         }
-                        if (n > lim) sb.append("\n  ... 共 ").append(n).append(" 条");
                     }
                 }
             } catch (Throwable t) {
@@ -211,6 +217,8 @@ public final class AudioProbe {
      */
     private static volatile boolean sDownmixTried = false;
 
+    private static volatile String sDownmixResult = "(未尝试)";
+
     private static void ensureStereoDownmix() {
         if (sDownmixTried) return;
         sDownmixTried = true;
@@ -218,10 +226,27 @@ public final class AudioProbe {
             Class<?> c = Class.forName("com.newin.nplayer.media.MediaPlayer");
             Method m = c.getMethod("setAudioOutputStereoDownmix", boolean.class);
             m.invoke(null, Boolean.TRUE);
+            sDownmixResult = "OK";
             Log.i(TAG, "setAudioOutputStereoDownmix(true) 已调用");
         } catch (Throwable t) {
+            sDownmixResult = "失败: " + t;
             Log.w(TAG, "setAudioOutputStereoDownmix 失败: " + t);
         }
+    }
+
+    /** 读私有字段（沿继承链）。 */
+    private static Object fieldOf(Class<?> c, Object obj, String name) throws Exception {
+        Class<?> k = c;
+        while (k != null) {
+            try {
+                java.lang.reflect.Field f = k.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(obj);
+            } catch (NoSuchFieldException e) {
+                k = k.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name + " on " + c.getName());
     }
 
     /** 沿继承链找方法（含 private），找不到返回 null。 */

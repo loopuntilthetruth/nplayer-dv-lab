@@ -302,3 +302,69 @@ selectedAudioStreamIndex=1        ← native 说选中了索引 1
 而 `mp.getClass()` 拿到的是 `MediaPlayer`（包装类），
 原来的查找只走父类链、且异常被 catch 吞掉。
 1.208 改成 `findMethodDeep`（getDeclaredMethod + 逐级父类）+ 显式打异常。
+
+---
+
+## ★★★★ 找到 enabled 的真正判定点（2026-11-22 反汇编）
+
+### 轨道 JSON 在哪生成
+
+不是 media.core.so，是 **`libnplayer.so`**。全库唯一同时含
+`sampleRate` / `subtype` / `divx_packed` / `channel` 的 so。
+证据（字符串常量，连续拼在 .rodata）：
+
+```
+lyrics.{.Video., .width: .height: .divx_packed: ."true".Audio.sampleRate: .
+channel: .Subtitle.Attachment.Unknown.name: .subtype: .,.language:.description:.enabled:.true.false.}.
+```
+
+### 调用链
+
+```
+Java  getTrackNative(i)                    (NewinMediaPlayer, native 方法)
+  ->  Java_com_..._NewinMediaPlayer_getTrackNative   (libnplayer.so @0x2545c)
+      -> NativePlayerView::get_track(int)             (libnplayer.so @0x25fc0, 2024B)
+         -> MediaPlayer::get_stream_info(i)      -> StreamInfo*
+         -> MediaPlayer::get_codec_info(i)       -> CodecInfo*
+```
+
+### 决定 enabled 的三条指令
+
+```asm
+26610:  394142e8    ldrb w8, [x23, #0x50]   ; ★ x23 = StreamInfo*, 读 +0x50 那个字节
+26614:  adrp x9, 0x4e000
+2661c:  add  x9, x9, #0xd50                ; "true"
+26620:  add  x10, x10, #0xd55              ; "false"
+26624:  7100011f    cmp  w8, #0x0
+2662c:  9a890141    csel x1, x10, x9, eq    ; 字节==0 -> "false"，否则 "true"
+```
+
+**`enabled` 就是 `StreamInfo + 0x50` 的 1 个字节。** 该片这里是 0。
+没有任何许可证检查、没有解码器试探 —— 纯粹读一个结构体字段。
+
+### 所以问题变成了：谁把 StreamInfo+0x50 写成 0？
+
+这是下一步要查的（`get_stream_info` 的返回，或 demuxer 填 StreamInfo 的地方）。
+
+### ⚠ 重要坑：dist 与 apk/inner 两份 libnplayer.so 不是同一份
+
+| 来源 | 大小 | get_track 地址 | enabled 判断点 |
+|---|---|---|---|
+| `apk/inner/lib/libnplayer.so` | 403,512 | 0x25590 | 0x25be0 |
+| `dist/nplayer-1.117.apk` 内层 | 415,800 | 0x25fc0 | **0x26610** |
+
+两者函数结构完全一致，整体平移 +0x430。
+构建用的是 dist 那份，所以补丁偏移必须取自 dist。
+`tools/patch_so_eac3.py` 里用「补丁点 + 前后两条指令」三重校验，
+版本不对会直接报错，不会静默打歪。
+
+### 1.210 的实验补丁
+
+```
+0x26610: e8424139 (ldrb w8,[x23,#0x50])  ->  28008052 (mov w8,#1)
+```
+4 字节等长替换，文件大小不变，只改这一个 so。
+
+预期二选一：
+- **有声音** -> 解码链路本身通，只是启用条件错了 -> 查 StreamInfo+0x50 的写入方
+- **仍无声** -> 解码器真建不起来，enabled 只是表象 -> 查 FFmpegAudioDecoder::open

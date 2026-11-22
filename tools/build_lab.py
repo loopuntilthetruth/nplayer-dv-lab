@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.208.apk"
-MOD_VER = "1.208-lab"
+OUT_NAME = "nplayer-lab-1.210.apk"
+MOD_VER = "1.210-lab"
 
 # 注入点：PlayerServiceV2.l0(MediaPlayer)
 #
@@ -437,6 +437,20 @@ def cmd_build():
     ext_dex = build_ext_dex()
     print('  ext dex:', len(ext_dex), 'bytes')
 
+    # ★ 1.210：EAC3 enabled 补丁（实验性，打 libnplayer.so 的 4 字节指令）
+    #   目的：验证「enabled=false 是不是唯一障碍」。
+    #   详见 tools/patch_so_eac3.py 顶部的推理。
+    so_patched = None
+    if '--no-so' not in sys.argv:
+        import patch_so_eac3 as P
+        with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+            so_raw = z.read(P.TARGET)
+        print('  [so] 原始 %d bytes' % len(so_raw))
+        so_patched = P.apply(so_raw)
+        P.verify(so_patched)
+    else:
+        print('  [so] --no-so：跳过 enabled 补丁')
+
     print('[6/7] 重建内层 + 外包装回')
     with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
         existing = set(n for n in z.namelist() if re.match(r'classes\d*\.dex$', n))
@@ -457,6 +471,8 @@ def cmd_build():
                 data = stripped_dex
             elif g0_dex and item.filename == g0_dex:
                 data = g0_new_dex
+            elif so_patched is not None and item.filename == 'lib/arm64-v8a/libnplayer.so':
+                data = so_patched
             # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
             # （config.json 里 originalSignature 是原版证书，由 pm hook 伪造）
             zout.writestr(item, data)
