@@ -168,3 +168,234 @@ tiny.ts    521KB  TS 封装
    reason=10 (USER REQUESTED) 会写明。
 5. **截图坐标要按真实分辨率换算** —— 1264x2780，截图被缩放过。
 6. **优先让用户手动操作 + 肉眼看** —— 比我反复猜测可靠得多。
+
+---
+
+# 深入反编译结论（2026-11-23 上午，设备未连接时）
+
+用 jadx 1.5.7 重做反编译（旧产物 55 个类失败，含最关键的 BaseListFragmentV2）。
+同时用 baksmali 手工还原了 jadx 放弃的 620 指令方法。
+
+## 一、流式播放确实存在，且是视频的默认路径
+
+`fragments/e.onItemClick`（混淆名）完整控制流：
+
+```java
+int type = item.j();          // 类型位掩码
+String path = item.l();       // 路径
+
+if (type == 0x30000) {              // Playlist
+    doPlaylistURL(path);
+    return;
+}
+if (type == 5 || type == 3 || type == 9 || type == 0xb) {
+    goto cond_183;                  // ★ Video/Audio/Subtitle → 流式播放
+}
+if (type == 7) {                    // Image
+    startActivity(ImageViewerActivity);
+    return;
+}
+if (type == 1) {                    // Directory
+    if (!isRoot() && isPlaylistURL(path)) { ...流式... }
+    // 否则往下
+}
+// cond_e8:
+if (path.startsWith("file://")) {
+    doActionView(path, type);       // 本地
+} else {
+    openNetFile(item);              // ★ 网络非视频：整片下载到 cache/tmp
+}
+```
+
+**结论：Video(5) 走的是 `makeMediaPlayerPlayList` + `NPlayerApplication.w`，
+是流式播放，不下载。** `openNetFile`（83GB 下载）只作用于非视频类型。
+
+**所以之前担心的「83GB 下载」不是视频路径的问题。**
+
+## 二、类型常量表（从 h/b/g.v(String) 反出）
+
+| 类型串 | 值 |
+|---|---|
+| Directory | 0x10000 (65536) |
+| **Video** | **5** |
+| Audio | 3 |
+| Image | 7 |
+| Document | 0xd (13) |
+| Subtitle | 9 |
+| 0xb (11) | 未知，与 Subtitle 同组 |
+| Playlist | 0x30000 |
+| Server | 0x50000 |
+| SMB | 0x430000 |
+
+## 三、makeMediaPlayerPlayList 的过滤逻辑（关键）
+
+遍历文件列表构建 playlist，**只有以下 type 会被加入**：
+
+```java
+for (g item : list) {
+    int t = item.j();
+    ArrayList<g> subs = new ArrayList<>();
+    if (t == 3 || t == 5 || t == 1 || t == 0xb) {
+        subs = getSubtitleURLs(item, allSubs);   // 找同名外挂字幕
+    } else if (t == 7) {
+        subs = null;                             // Image，跳过字幕
+    } else if (t != 9) {
+        continue;                                // ★ 其他类型直接跳过
+    }
+    playlist.addItem(new MediaPlayerItem(
+        item.l(), item.b(), item.b(), t, item.c()));
+}
+```
+
+若起始项找不到（`item == null`），返回 `null`；
+`onItemClick` 收到 null 就 `return`（静默退出）。
+
+## 四、已定位的薄弱点
+
+### 1. movieExtensionSet 大小写敏感
+
+```java
+// 构建：全小写
+movieExtensionSet = new HashSet<>(Arrays.asList(
+    "264;...;m2t;m2ts;m2v;...".split(";")));
+
+// 查询：不转小写
+public static String getFileExtenstion(String str) {
+    int i = str.lastIndexOf(".");
+    return i == -1 ? "" : str.substring(i + 1);   // 原样返回
+}
+```
+
+文件名叫 `00001.M2TS` 或 `00001.M2ts` 就判定失败。
+原盘通常全小写，但 SMB 服务器（尤其 Windows）可能改变大小写。
+
+### 2. Util.getMimeType 对 m2ts 返回 null
+
+```java
+MimeTypeMap.getSingleton().getMimeTypeFromExtension("m2ts")  // → null
+```
+
+安卓系统表里没有 m2ts。1.236 已修（TsMime.fix）。
+
+### 3. utils/e.b(File) 的自有映射表也没有 ts 家族
+
+`utils/e.a` 是个 60+ 条的 HashMap（asm/epub/gz/ttf/dwg/adp/mka/mj2/mpa/ogv/flv/mkv...），
+**没有 ts/m2ts/m2t/mts**。不过这条只被 `e.b(File)` 用，主流程不走它。
+
+## 五、尚未确认（等设备验证）
+
+「媒体类型无效」弹窗的确切出处还未找到。候选：
+1. `NPlayerApplication.C()` 里播放器初始化失败
+2. `MediaPlayerPlayList` 为空时上层报错
+3. 解码器能力判定（弹窗资源与「外部解码器版本不匹配」相邻）
+
+**1.237 已注入两个探针，装到手机点一次 m2ts 就能定位：**
+- `TypeProbe: ext=m2ts isMovie=true/false` —— 扩展名判定
+- `TypeProbe: click type=N path=...` —— 实际类型值
+
+## 六、工具
+
+- jadx 1.5.7 已存：`D:/Documents/vibe_coding/_tools/jadx/lib/jadx-1.5.7-all.jar`
+- 全量反编译太慢（11678 类，40 分钟未完成），建议按 dex 分片：
+  `java -jar jadx-1.5.7-all.jar -d OUT --no-res --show-bad-code <某个dex>`
+
+---
+
+# 完整反编译成功（同日上午，第二次）
+
+## 之前失败的原因
+
+**`jadx-1.5.7-all.jar` 的 Main-Class 是 `jadx.gui.JadxGUI`，不是 CLI。**
+用 `java -jar` 启动的是 GUI 版，它要开 AWT 窗口，在无显示器环境挂死：
+
+```
+Exception in thread "AWT-EventQueue-0" java.awt.HeadlessException
+    at java.desktop/java.awt.Frame.<init>
+    at jadx.gui.ui.MainWindow.<init>(MainWindow.java:268)
+```
+
+之前两次「跑 40 分钟无产出」全是这个原因，不是性能问题。
+
+## 正确用法
+
+```bash
+java -cp jadx-1.5.7-all.jar jadx.cli.JadxCLI \
+     -d OUT --no-res --show-bad-code -j 8 app.apk
+```
+
+**22 秒完成 3605 个类**，产出 5392 个 java 文件。
+
+## 成果对比
+
+| | 旧产物 | 新产物 |
+|---|---|---|
+| java 文件 | 265 | **5392** |
+| 反编译失败的文件 | 55 | **12** |
+| 关键类 | ❌ BaseListFragmentV2 失败 | ✅ fragments/e.java 7562 行完整 |
+
+`onItemClick`（620 指令）、`makeMediaPlayerPlayList`（1320 行）全部反出。
+
+## 关键结构（完整反编译确认）
+
+### 类名对应（混淆名 → 真实用途）
+
+| 混淆 | 真实 |
+|---|---|
+| `fragments/e` | BaseListFragmentV2（SMB/网络列表） |
+| `fragments/d` | BaseListFragment（本地列表） |
+| `h/b/g` | 文件项（j()=类型 int，l()=路径，b()=文件名） |
+| `j/g` | **另一个同名类**，j() 返回 long（大小）—— 别搞混 |
+
+### makeMediaPlayerPlayList 的 null 返回点
+
+```java
+protected MediaPlayerPlayList makeMediaPlayerPlayList(
+        List<g> list, ArrayList<g> subs, String dir, String startPath, boolean z) {
+
+    MediaPlayerPlayList pl = new MediaPlayerPlayList();
+
+    // ★ 按路径找起始项，String.equals 严格比较
+    do {
+        if (!it.hasNext()) { next = null; break; }
+        next = it.next();
+    } while (!next.l().equals(startPath));
+
+    if (next == null) return null;        // ★ 找不到 → null
+
+    int t = next.j();
+    if (t == 3)      { ... }
+    else if (t == 5) { /* Video，进 z4=true 流程 */ }
+    else if (t == 1) { z5 = true; }
+    else if (t == 11){ z6 = true; }
+    else if (t == 7) { z7 = true; }
+    else if (t == 9) { /* Subtitle → 找同名媒体 */ }
+    else return null;                     // ★ 其他类型全返回 null
+    ...
+}
+```
+
+调用处：
+
+```java
+pl = makeMediaPlayerPlayList(...);
+if (pl == null) return;                   // ★ 静默退出，无提示
+NPlayerApplication.w(activity, pl, ..., 4096);
+```
+
+**结论：任何导致 `next == null` 或类型不匹配的原因，表现都是"点了没反应"。**
+
+## 待验证（等设备）
+
+`TypeProbe` 会打出：
+- `TypeProbe: ext=m2ts isMovie=true/false`
+- `TypeProbe: click type=N path=...`
+
+三种可能：
+1. `type=5` 且成功播放 → 之前的问题可能已由 TsMime 修复
+2. `type=5` 但仍失败 → 问题在播放器/解码阶段，不在类型判定
+3. `type!=5` → 扩展名判定失败，查 SMB 返回的扩展名大小写
+
+## 工具位置
+
+- jadx 1.5.7：`D:/Documents/vibe_coding/_tools/jadx/lib/jadx-1.5.7-all.jar`
+- 完整反编译产物：`build/jadx-full2/sources/`（5392 文件）
