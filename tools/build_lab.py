@@ -45,8 +45,8 @@ LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NP = r'D:/Documents/vibe_coding/nplayer'
 
 # 底座：1.117 正式版
-BASE_APK = os.path.join(NP, 'dist', 'nplayer-1.117.apk')
-WORK = os.path.join(LAB, 'build', 'lab')
+BASE_APK = os.path.join(NP, 'build', 'shell-117-v12d.apk')
+WORK = os.path.join(LAB, 'build', 'lab-%d' % os.getpid())
 DIST = os.path.join(LAB, 'out')
 
 SDK = r'C:/Users/luoji/.workbuddy/binaries/android-sdk'
@@ -67,8 +67,8 @@ SMALI = os.path.join(tools_dir, 'smali.jar')
 
 EXT_SRC = os.path.join(LAB, 'module-src', 'ext')
 
-OUT_NAME = "nplayer-lab-1.237.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk" if '--release' not in sys.argv else "nplayer-lab-1.213-release.apk"
-MOD_VER = "1.237-lab"
+OUT_NAME = "nplayer-1.124-merged.apk"
+MOD_VER = "1.124-merged"
 
 # 要打的 so（内外层路径相同）
 SO_TARGET = 'lib/arm64-v8a/libffmpeg.so'
@@ -286,6 +286,7 @@ def build_ext_dex():
     #   ext.AudioProbe   —— 音轨诊断（仅诊断版）
     #   com.nplayerlab.dv.NpDvHook —— DV 开关（功能，两种模式都要）
     srcs = [os.path.join(EXT_SRC, 'RotExt.java'),
+            os.path.join(EXT_SRC, 'PermExt.java'),
             os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'NpDvHook.java'),
             os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvToggle.java'),
             os.path.join(EXT_SRC, 'com', 'nplayerlab', 'dv', 'DvMenuToggle.java'),
@@ -585,6 +586,39 @@ def patch_dv_menu(smali_dir):
                 src2 = src2[:m2 + 1] + DV_MENUCLOSE_PATCH + src2[m2 + 1:]
                 open(p, "w", encoding="utf-8", newline=chr(10)).write(src2)
                 print("  [dv] 已注入菜单关闭重载")
+    return True
+
+
+APP_CLASS = 'com/newin/nplayer/NPlayerApplication.smali'
+APP_METHOD = '.method public onCreate()V'
+
+
+def patch_perm(smali_dir):
+    """1.124：在 NPlayerApplication.onCreate 注入 PermExt.onAppCreate。
+
+    作用：Android 11+ 的全文件访问（MANAGE_EXTERNAL_STORAGE）是特殊权限，
+    requestPermissions 弹不出来，只能在系统设置里手动开。这里让它首次启动时
+    弹一次引导框，点「去开启」直接跳设置页 —— 非 root 用户自己就能搞定。
+    清单里的 <uses-permission> 由 LSPatch --add-permission 注入。
+    """
+    p = os.path.join(smali_dir, APP_CLASS)
+    if not os.path.exists(p):
+        print('  [perm] 找不到 %s，跳过' % APP_CLASS)
+        return False
+    src = open(p, 'r', encoding='utf-8').read()
+    if 'PATCH-PERM' in src:
+        print('  [perm] 已是补丁态，跳过')
+        return True
+    i = src.find(APP_METHOD)
+    if i < 0:
+        print('  [perm] 未找到 %s，跳过' % APP_METHOD)
+        return False
+    j = src.find(chr(10), i) + 1
+    inject = (chr(10) + '    # PATCH-PERM 1.124: 全文件访问引导（弹窗 + 跳系统设置）' + chr(10)
+              + '    invoke-static {p0}, Lext/PermExt;->onAppCreate(Landroid/content/Context;)V' + chr(10))
+    src = src[:j] + inject + src[j:]
+    open(p, 'w', encoding='utf-8').write(src)
+    print('  [perm] PermExt.onAppCreate 已注入 NPlayerApplication.onCreate')
     return True
 
 
@@ -893,6 +927,9 @@ def cmd_build():
         sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', tmpdex, '-o', smali_dir])
         patch_dv_hook(smali_dir)
         patch_dv_key(smali_dir)
+        # 1.124：NPlayerApplication 若与本 dex 同文件，就地注入权限引导
+        if find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/NPlayerApplication;') == dex_name:
+            patch_perm(smali_dir)
         outdex = os.path.join(WORK, 'patched.dex')
         if os.path.exists(outdex):
             os.remove(outdex)
@@ -916,6 +953,8 @@ def cmd_build():
         patch_probe(smali_dir)
         patch_dv_hook(smali_dir)
         patch_dv_key(smali_dir)
+        if find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/NPlayerApplication;') == dex_name:
+            patch_perm(smali_dir)
 
         print('[5/7] 重打 dex + 编译 ext dex')
         outdex = os.path.join(WORK, 'patched.dex')
@@ -947,6 +986,8 @@ def cmd_build():
         patch_type_probe_click(vdir)
         # DV 菜单开关是功能（不是诊断），两种模式都注入
         changed = patch_dv_menu(vdir)
+        if find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/NPlayerApplication;') == vv2_dex:
+            patch_perm(vdir)
         if not RELEASE:
             changed = patch_g0_force(vdir) or changed
             changed = patch_select_track(vdir) or changed
@@ -974,6 +1015,31 @@ def cmd_build():
         raise SystemExit('RotExt 和 PlayerServiceV2 在同一个 dex，需要合并处理，未实现')
     stripped_dex = strip_and_rebuild_dex(inner_bytes, rot_dex, ('ext/RotExt',))
 
+    # 1.124：PermExt（全文件访问引导）在 classes1（NPlayerApplication 所在 dex），
+    #   与 PlayerServiceV2 / VideoViewV2 都不是同一个 dex，单独走一轮。
+    app_dex = find_dex_defining(inner_bytes, b'Lcom/newin/nplayer/NPlayerApplication;')
+    perm_new_dex = None
+    if app_dex not in (dex_name, vv2_dex):
+        print('  NPlayerApplication 在 %s，注入 PermExt 权限引导' % app_dex)
+        with zipfile.ZipFile(io.BytesIO(inner_bytes)) as z:
+            app_raw = z.read(app_dex)
+        adir = os.path.join(WORK, 'smali-app')
+        if os.path.isdir(adir):
+            shutil.rmtree(adir, ignore_errors=True)
+        os.makedirs(adir, exist_ok=True)
+        atmp = os.path.join(WORK, 'app.dex')
+        open(atmp, 'wb').write(app_raw)
+        sh([JAVA, '-Xmx4g', '-jar', BAKSMALI, 'disassemble', atmp, '-o', adir])
+        patch_perm(adir)
+        aout = os.path.join(WORK, 'app-patched.dex')
+        if os.path.exists(aout):
+            os.remove(aout)
+        sh([JAVA, '-Xmx4g', '-jar', SMALI, 'assemble', '--api', '28', adir, '-o', aout])
+        perm_new_dex = open(aout, 'rb').read()
+        print('  %s: %d -> %d bytes' % (app_dex, len(app_raw), len(perm_new_dex)))
+    else:
+        print('  NPlayerApplication 与已处理 dex 相同，跳过 PermExt')
+
     ext_dex = build_ext_dex()
     check_inject_targets()
     print('  ext dex:', len(ext_dex), 'bytes')
@@ -998,8 +1064,10 @@ def cmd_build():
     # DV MIME 改写 hook so（默认关闭，靠 /sdcard/Download/nplab-dv-on 开启）
     dv_so_path = build_dv_so()
 
+    # 1.124：改用主线修好的库（导出 120 符号 + version-script 链接 +
+    # ff_seek_frame_binary 的空指针检查）。lab 原库缺那条 cbz，无索引容器会崩。
     ffmpeg_rebuild = os.path.join(
-        r'D:/Documents/vibe_coding/nplayer/ffmpeg-build', 'rebuild', 'libffmpeg.so')
+        r'D:/Documents/vibe_coding/nplayer/ffmpeg-build', 'libffmpeg-fix.so')
     so_patched = None
     if '--orig-ffmpeg' in sys.argv:
         print('  [ffmpeg] --orig-ffmpeg：用原厂库')
@@ -1032,6 +1100,8 @@ def cmd_build():
                 data = stripped_dex
             elif g0_dex and item.filename == g0_dex:
                 data = g0_new_dex
+            elif perm_new_dex is not None and item.filename == app_dex:
+                data = perm_new_dex
             elif so_patched is not None and item.filename == SO_TARGET:
                 data = so_patched
             # 内层的 META-INF 签名会因 dex 变化而失效，LSPatch 外壳不校验内层签名
