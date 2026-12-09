@@ -45,7 +45,7 @@ LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NP = r'D:/Documents/vibe_coding/nplayer'  # 仅历史参考，构建不再依赖
 
 # FFmpeg 工具链（NDK 2.3GB，不入库）。优先取环境变量，否则用本机共享路径。
-NDK_ENV = os.environ.get('NPLAYER_NDK_ROOT', r'D:/Documents/vibe_coding/nplayer/ffmpeg-build')
+NDK_ENV = os.environ.get('NPLAYER_NDK_ROOT', r'D:/Documents/vibe_coding/_toolchain')
 
 # 底座：1.117 正式版
 BASE_APK = os.path.join(LAB, 'vendor', 'shell-117-v12d.apk')
