@@ -14,6 +14,11 @@ ffmpeg-src/
 apk/inner*/
 decompiled*/
 
+# 大体积依赖：.tools(25MB) / vendor(80MB) 不入库。
+# 1.124 起本仓库自包含构建，但这两个目录需本机存在（README「构建前置」有说明）。
+.tools/
+vendor/
+
 # 临时
 *.log
 __pycache__/

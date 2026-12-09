@@ -42,10 +42,13 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 LAB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NP = r'D:/Documents/vibe_coding/nplayer'
+NP = r'D:/Documents/vibe_coding/nplayer'  # 仅历史参考，构建不再依赖
+
+# FFmpeg 工具链（NDK 2.3GB，不入库）。优先取环境变量，否则用本机共享路径。
+NDK_ENV = os.environ.get('NPLAYER_NDK_ROOT', r'D:/Documents/vibe_coding/nplayer/ffmpeg-build')
 
 # 底座：1.117 正式版
-BASE_APK = os.path.join(NP, 'build', 'shell-117-v12d.apk')
+BASE_APK = os.path.join(LAB, 'vendor', 'shell-117-v12d.apk')
 WORK = os.path.join(LAB, 'build', 'lab-%d' % os.getpid())
 DIST = os.path.join(LAB, 'out')
 
@@ -61,7 +64,7 @@ KEYSTORE = os.path.join(SDK, 'debug.keystore')
 KS_PASS = 'android'
 KS_ALIAS = 'androiddebugkey'
 
-tools_dir = os.path.join(NP, '.tools')
+tools_dir = os.path.join(LAB, '.tools')
 BAKSMALI = os.path.join(tools_dir, 'baksmali.jar')
 SMALI = os.path.join(tools_dir, 'smali.jar')
 
@@ -202,7 +205,7 @@ def build_dv_so():
     src = os.path.normpath(src)
     if not os.path.exists(src):
         raise SystemExit('缺源文件: %s' % src)
-    ndk = os.path.join(r'D:/Documents/vibe_coding/nplayer/ffmpeg-build',
+    ndk = os.path.join(NDK_ENV,
                        'android-ndk-r27c', 'toolchains', 'llvm', 'prebuilt',
                        'windows-x86_64', 'bin', 'aarch64-linux-android28-clang.cmd')
     out = os.path.join(WORK, 'libnplabdv.so')
@@ -1064,10 +1067,9 @@ def cmd_build():
     # DV MIME 改写 hook so（默认关闭，靠 /sdcard/Download/nplab-dv-on 开启）
     dv_so_path = build_dv_so()
 
-    # 1.124：改用主线修好的库（导出 120 符号 + version-script 链接 +
-    # ff_seek_frame_binary 的空指针检查）。lab 原库缺那条 cbz，无索引容器会崩。
-    ffmpeg_rebuild = os.path.join(
-        r'D:/Documents/vibe_coding/nplayer/ffmpeg-build', 'libffmpeg-fix.so')
+    # 1.124：用修好的库（120 符号 version-script 链接 + ff_seek_frame_binary
+    # 的空指针检查）。lab 原库缺那条 cbz，无索引容器会崩。
+    ffmpeg_rebuild = os.path.join(LAB, 'vendor', 'libffmpeg-eac3.so')
     so_patched = None
     if '--orig-ffmpeg' in sys.argv:
         print('  [ffmpeg] --orig-ffmpeg：用原厂库')
@@ -1186,8 +1188,9 @@ def cmd_verify(skip_so=False):
     # 内外层的 libffmpeg.so 都必须是重编版（外层才是系统实际加载的）
     if so_patched_expected:
         import subprocess
-        ndk = (r'D:/Documents/vibe_coding/nplayer/ffmpeg-build/android-ndk-r27c'
-               r'/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe')
+        ndk = os.path.join(NDK_ENV, 'android-ndk-r27c',
+                           'toolchains', 'llvm', 'prebuilt',
+                           'windows-x86_64', 'bin', 'llvm-readelf.exe')
         zf = zipfile.ZipFile(final)
         zi2 = zipfile.ZipFile(io.BytesIO(zf.read(INNER_ENTRY)))
         for tag, zz in (('外层', zf), ('内层', zi2)):

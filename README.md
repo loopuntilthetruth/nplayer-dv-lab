@@ -206,3 +206,25 @@ out/                产物（gitignore）
    `build/lab-<pid>`，每轮独立，不触发 rmtree。
 
 产物：`out/nplayer-1.124-merged.apk`（68,955,405 B）。
+
+---
+
+## 构建前置（1.124 起本仓库自包含）
+
+不再依赖 `vibe_coding/nplayer` 那条线。构建前需要本机存在：
+
+| 路径 | 大小 | 说明 |
+|---|---|---|
+| `.tools/` | 25 MB | baksmali / smali / lspatch 等 jar |
+| `vendor/shell-117-v12d.apk` | 66 MB | 1.117 内层 + 双权限的混合壳（旋转补丁的载体） |
+| `vendor/libffmpeg-eac3.so` | 14 MB | 修好的 FFmpeg（EAC3/TrueHD/MLP + seek 空检查） |
+| NDK（`NPLAYER_NDK_ROOT`） | 2.3 GB | 只编 `libnplabdv.so` 用，默认找 `nplayer/ffmpeg-build` |
+
+前三项体积大、不入库；NDK 用环境变量指定：
+
+```bash
+export NPLAYER_NDK_ROOT=/d/path/to/ffmpeg-build
+python tools/build_lab.py build --release
+```
+
+产物：`out/nplayer-1.124-merged.apk`。
