@@ -178,3 +178,31 @@ out/                产物（gitignore）
 - **Dolby Vision**：未开始。注意本片是 `DV HDR H.265`，设备声明
   `hdrTypes` 里有 `DOLBY_VISION`，但 nPlayer 走软解，需单独查。
 - 旧笔记里「推翻稳定版结论」的部分已被本轮真机实证推翻，**以本 README 为准**。
+
+---
+
+## 1.124-merged：并入主线的 EAC3 修复与权限功能
+
+底座仍是本仓库的 DV 线（1.237），把另一条线（`vibe_coding/nplayer`，1.123）的三块改动并进来。
+
+| 项 | 来源 | 状态 |
+|---|---|---|
+| EAC3 / TrueHD / MLP 软解 | 主线 1.123 的重编库 | 实测有声（6ch 48kHz 播满 12s） |
+| 全文件访问权限 | 主线 1.119/1.120 | 弹窗引导正常，非 root 可用 |
+| DV 开关 | 本仓库 1.235 | 功能保留 |
+
+**为什么换掉 lab 原来的 ffmpeg 库**：那把库同样缺 `ff_seek_frame_binary` 里
+`if (st->index_entries)` 的空检查（`cbz` 计数为 0），遇到无索引容器（TS）
+在 `find_stream_info` 之前 seek 会段错误。主线的库已修（加显式 else 分支 +
+120 符号 version-script 链接）。
+
+合并时踩的坑：
+
+1. **不能用原始壳重打** —— 直接拿 origin-1807 做壳会丢掉 1.117 的全部旋转补丁。
+   正解是「1.117 的内层 + 带双权限的外壳」拼混合壳。
+2. **LSPatch 外壳有重叠条目**，普通 zipfile 读取报 `Overlapped entries`。
+   用 `nplayer/tools/clean_apk.py` 按本地文件头 raw 读后重打成干净 zip。
+3. **批量删除会被安全钩子拦**（smali 目录 8000+ 文件）。构建工作目录改成
+   `build/lab-<pid>`，每轮独立，不触发 rmtree。
+
+产物：`out/nplayer-1.124-merged.apk`（68,955,405 B）。
